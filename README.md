@@ -1,3 +1,5 @@
+![Vocal Manifold Visualizer](Repo_img.png)
+
 # Vocal Manifold Visualizer
 
 This system transforms audio into an interactive 3D visualization by analyzing the spectral characteristics of sound over time. Rather than displaying a traditional waveform or spectrogram, it creates a spatial map where the geometry itself represents sonic similarity, allowing you to see the "shape" of a voice or musical performance.
