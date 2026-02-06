@@ -2,59 +2,107 @@
 
 # Vocal Manifold Visualizer
 
-This system transforms audio into an interactive 3D visualization by analyzing the spectral characteristics of sound over time. Rather than displaying a traditional waveform or spectrogram, it creates a spatial map where the geometry itself represents sonic similarity, allowing you to see the "shape" of a voice or musical performance.
+This system transforms audio into an interactive 3D visualization by separating it into individual instrument stems using ML-based source separation, then mapping each stem's acoustic features into a shared 3D space. The result is a spatial map where you can see drums, bass, vocals, and other instruments as distinct colored clusters — revealing the "shape" of a song's structure.
 
-## How the Audio is Analyzed
+## Architecture
 
-The audio file is divided into small overlapping frames (windows of 2048 samples with 512-sample hops), and each frame is analyzed to extract meaningful acoustic features:
+```
+[Audio File] → [Python Backend] → [Browser Frontend]
+                    │
+                    ├── Demucs source separation (4 stems)
+                    ├── Per-stem feature extraction (MFCC + Chroma)
+                    ├── UMAP 3D embedding (all stems combined)
+                    └── JSON → served to frontend via HTTP
+```
 
-- **MFCCs (Mel-Frequency Cepstral Coefficients)**: A set of 13 coefficients that capture the timbral characteristics of sound. MFCCs approximate how the human ear perceives frequency content, making them effective at distinguishing different vowel sounds, vocal textures, and tonal qualities. They are widely used in speech recognition and music information retrieval.
+The Python backend does the heavy computation once per upload. The frontend is a lightweight Three.js viewer that renders pre-computed positions with accurate stem labels.
 
-- **Chroma Features**: A 12-dimensional vector representing the energy distribution across the 12 pitch classes (C, C#, D, ... B). This captures the harmonic and melodic content of the sound, independent of octave. Chroma features help identify tonal centers and pitch patterns in the audio.
+## How It Works
 
-- **Spectral Centroid**: The "center of mass" of the frequency spectrum, indicating whether the sound energy is concentrated in lower or higher frequencies. A higher centroid means a brighter, sharper sound; a lower centroid indicates a darker, warmer tone.
+### 1. Source Separation (Demucs)
 
-- **RMS Energy**: The root mean square of the signal amplitude, representing the perceived loudness or intensity of each frame.
+The uploaded audio is separated into 4 stems using Meta's [Demucs](https://github.com/facebookresearch/demucs) (`htdemucs` model):
 
-## Dimensionality Reduction with UMAP
+- **Drums** — percussive elements
+- **Bass** — low-frequency harmonic content
+- **Vocals** — singing, speech
+- **Other** — guitars, synths, keys, everything else
 
-Each audio frame produces a 25-dimensional feature vector (13 MFCCs + 12 chroma values). To visualize this in 3D space, we use UMAP (Uniform Manifold Approximation and Projection), a dimensionality reduction algorithm that compresses high-dimensional data while preserving local neighborhood relationships.
+The separated stem files are saved to `stems/latest/` (with the previous run kept in `stems/previous/`).
 
-The key property of UMAP is that frames with similar acoustic content end up positioned close together in 3D space, while frames with different spectral characteristics are placed far apart. This means:
+### 2. Per-Stem Feature Extraction
 
-- Repeated syllables, sustained vowels, or consistent timbres will form tight clusters
-- Transitions between different sounds create trajectories through the space
-- Distinct phonemes, pitch shifts, or textural changes occupy separate regions of the manifold
+Each stem is analyzed independently using the same frame parameters (2048-sample windows, 512-sample hops):
 
-## Visual Mapping
+- **MFCCs (13 coefficients)**: Timbral characteristics — how the human ear perceives frequency content. Effective at distinguishing vocal textures, drum hits, bass tones, etc.
 
-The extracted features are mapped to visual properties as follows:
+- **Chroma (12 bins)**: Energy across the 12 pitch classes (C, C#, D, ... B). Captures harmonic and melodic content independent of octave.
 
-| Visual Property | Mapped Feature | Description |
-|-----------------|----------------|-------------|
-| **Position (X, Y, Z)** | UMAP projection of MFCCs + Chroma | Represents timbral and harmonic similarity across the entire audio file |
-| **Color** | Spectral Centroid | Purple/magenta for lower frequencies (darker sounds), cyan/green for higher frequencies (brighter sounds) |
-| **Size** | RMS Energy | Louder moments produce larger spheres, quieter moments produce smaller ones |
-| **Opacity** | RMS Energy | Quieter frames appear more transparent, louder moments are more solid |
-| **Trajectory Line** | Temporal order | Connects all points chronologically, showing how sound evolves through feature space |
+- **Spectral Centroid**: Center of mass of the frequency spectrum — brighter sounds have higher centroids.
 
-## Interactivity
+- **RMS Energy**: Perceived loudness per frame. Silent frames (below threshold) are filtered out.
 
-- **Auto-rotation**: The visualization rotates slowly on its vertical axis, allowing observation from different angles
-- **Manual orbit**: Click and drag to rotate the camera freely
-- **Zoom**: Scroll to zoom in and out
-- **Playback controls**: Use play/reset to watch the visualization build progressively as the audio plays
+Because features are extracted from isolated stems rather than the full mix, each frame's feature vector is "pure" — not contaminated by other instruments bleeding in.
 
-## Technical Stack
+### 3. UMAP Dimensionality Reduction
 
-- **Three.js**: 3D rendering and scene management
-- **Meyda**: Real-time audio feature extraction
-- **UMAP-js**: Dimensionality reduction for manifold projection
+All stems' feature vectors (25D: 13 MFCCs + 12 chroma) are combined into a single dataset and projected into 3D using UMAP (Uniform Manifold Approximation and Projection).
+
+Since each stem has distinct spectral characteristics, they naturally form **separate clusters** in the UMAP embedding:
+
+- Drum frames cluster together (similar percussive features)
+- Vocal frames cluster together (similar harmonic/formant features)
+- Bass and other instruments form their own regions
+
+Frames are sorted by time so all stems at the same moment in the song are revealed together during playback.
+
+### 4. Visualization
+
+| Visual Property | Mapped To | Description |
+|---|---|---|
+| **Position (X, Y, Z)** | UMAP(MFCC + Chroma) | Timbral/harmonic similarity — similar sounds are near each other |
+| **Color** | Stem source | Drums (red-pink), Bass (orange), Vocals (cyan), Other (purple), Silence (dark gray) |
+| **Size** | RMS Energy | Louder frames are larger spheres |
+| **Opacity** | RMS Energy | Quieter frames are more transparent |
+| **Lines** | Per-stem temporal order | Each stem has its own connecting line (no cross-stem spaghetti) |
+| **Playheads** | Per-stem current position | 4 glowing playheads track each stem independently during playback |
+
+## Setup
+
+```bash
+# Create a virtual environment
+python3 -m venv backend
+source backend/bin/activate
+
+# Install dependencies
+pip install -r requirements.txt
+```
 
 ## Usage
 
-1. Open the HTML file in a browser (served via local server for best results)
-2. Click "Choose file" and select an audio file
-3. Wait for feature extraction and UMAP computation to complete
-4. Press "Play" to watch the visualization build in sync with the audio
-5. Use "Reset" to clear and replay
+```bash
+# Start the server (opens browser automatically)
+python separate.py
+```
+
+1. Your browser opens to `http://127.0.0.1:8765`
+2. Upload any audio file (wav, mp3, flac, etc.)
+3. Wait for processing (Demucs separation + UMAP takes a few minutes)
+4. Press **PLAY** to watch the visualization build in sync with the audio
+5. Press **RESET** to replay
+
+Upload another file anytime — stems rotate automatically (keeps current + previous).
+
+## Interactivity
+
+- **Auto-rotation**: Scene rotates slowly for observation from different angles
+- **Manual orbit**: Click and drag to rotate the camera
+- **Zoom**: Scroll to zoom in/out
+- **Stem labels**: Permanent 3D labels float above each stem's cluster centroid
+
+## Technical Stack
+
+- **[Demucs](https://github.com/facebookresearch/demucs)**: ML source separation (PyTorch)
+- **[librosa](https://librosa.org/)**: Audio feature extraction
+- **[UMAP](https://umap-learn.readthedocs.io/)**: Dimensionality reduction
+- **[Three.js](https://threejs.org/)**: 3D rendering and scene management
