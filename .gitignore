@@ -1,0 +1,7 @@
+Music_to_Try/
+backend/
+Imgs/
+stems/
+.DS_Store
+__pycache__/
+*.pyc

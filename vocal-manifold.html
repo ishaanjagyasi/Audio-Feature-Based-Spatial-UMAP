@@ -6,7 +6,6 @@
     <title>Vocal Manifold Visualization</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/meyda@5.6.0/dist/web/meyda.min.js"></script>
     <style>
         body {
             margin: 0;
@@ -71,6 +70,21 @@
             color: #888;
             margin-top: 10px;
         }
+        #progress-bar {
+            width: 100%;
+            height: 3px;
+            background: #222;
+            margin-top: 8px;
+            border-radius: 2px;
+            overflow: hidden;
+            display: none;
+        }
+        #progress-fill {
+            height: 100%;
+            background: #0ff;
+            width: 0%;
+            transition: width 0.3s;
+        }
         .param {
             font-size: 10px;
             color: #555;
@@ -85,7 +99,7 @@
             width: 70px;
         }
         audio { display: none; }
-        
+
         #legend {
             position: fixed;
             bottom: 20px;
@@ -107,60 +121,17 @@
         .legend-item {
             display: flex;
             align-items: center;
-            margin: 8px 0;
+            margin: 6px 0;
+        }
+        .legend-swatch {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            margin-right: 10px;
+            flex-shrink: 0;
         }
         .legend-item span {
             color: #888;
-        }
-        .gradient-bar {
-            width: 120px;
-            height: 12px;
-            border-radius: 2px;
-            margin-right: 10px;
-        }
-        .color-gradient {
-            background: linear-gradient(to right, 
-                hsl(288, 85%, 45%), 
-                hsl(240, 85%, 45%), 
-                hsl(200, 85%, 45%), 
-                hsl(160, 85%, 45%));
-        }
-        .size-gradient {
-            background: linear-gradient(to right, #222, #888);
-            position: relative;
-        }
-        .size-gradient::before {
-            content: '';
-            position: absolute;
-            left: 5px;
-            top: 50%;
-            transform: translateY(-50%);
-            width: 4px;
-            height: 4px;
-            background: #fff;
-            border-radius: 50%;
-        }
-        .size-gradient::after {
-            content: '';
-            position: absolute;
-            right: 5px;
-            top: 50%;
-            transform: translateY(-50%);
-            width: 10px;
-            height: 10px;
-            background: #fff;
-            border-radius: 50%;
-        }
-        .opacity-gradient {
-            background: linear-gradient(to right, rgba(100,100,100,0.1), rgba(200,200,200,1));
-        }
-        .legend-labels {
-            display: flex;
-            justify-content: space-between;
-            width: 120px;
-            margin-right: 10px;
-            font-size: 9px;
-            color: #555;
         }
     </style>
 </head>
@@ -170,65 +141,72 @@
         <input type="file" id="fileInput" accept="audio/*">
         <button id="playBtn">PLAY</button>
         <button id="resetBtn">RESET</button>
-        <div id="status">awaiting audio file...</div>
+        <div id="status">upload an audio file to begin</div>
+        <div id="progress-bar"><div id="progress-fill"></div></div>
         <div class="param">
             <div><span class="label">Position:</span> UMAP(MFCC+Chroma)</div>
-            <div><span class="label">Color:</span> Spectral Centroid</div>
+            <div><span class="label">Color:</span> Stem (source)</div>
             <div><span class="label">Size:</span> RMS Energy</div>
             <div><span class="label">Opacity:</span> RMS Energy</div>
         </div>
     </div>
 
     <div id="legend">
-        <h2>Legend</h2>
+        <h2>Stems</h2>
         <div class="legend-item">
-            <div class="gradient-bar color-gradient"></div>
-            <span>Color = Spectral Centroid</span>
+            <div class="legend-swatch" style="background: #FF3366;"></div>
+            <span>Drums</span>
         </div>
-        <div class="legend-labels">
-            <span>Low freq</span>
-            <span>High freq</span>
+        <div class="legend-item">
+            <div class="legend-swatch" style="background: #FF6633;"></div>
+            <span>Bass</span>
         </div>
-        <div class="legend-item" style="margin-top: 12px;">
-            <div class="gradient-bar size-gradient"></div>
-            <span>Size = RMS Energy</span>
+        <div class="legend-item">
+            <div class="legend-swatch" style="background: #33CCFF;"></div>
+            <span>Vocals</span>
         </div>
-        <div class="legend-labels">
-            <span>Quiet</span>
-            <span>Loud</span>
+        <div class="legend-item">
+            <div class="legend-swatch" style="background: #9933FF;"></div>
+            <span>Other</span>
         </div>
-        <div class="legend-item" style="margin-top: 12px;">
-            <div class="gradient-bar opacity-gradient"></div>
-            <span>Opacity = RMS Energy</span>
-        </div>
-        <div class="legend-labels">
-            <span>Quiet</span>
-            <span>Loud</span>
+        <div class="legend-item">
+            <div class="legend-swatch" style="background: #333333;"></div>
+            <span>Silence</span>
         </div>
     </div>
 
     <div id="canvas-container"></div>
     <audio id="audio"></audio>
 
-    <script type="module">
-        import { UMAP } from 'https://cdn.skypack.dev/umap-js@1.3.3';
-        window.UMAPClass = UMAP;
-        console.log('UMAP loaded');
-    </script>
-    
     <script>
+        // Stem color map
+        const STEM_COLORS = {
+            drums:   new THREE.Color('#FF3366'),
+            bass:    new THREE.Color('#FF6633'),
+            vocals:  new THREE.Color('#33CCFF'),
+            other:   new THREE.Color('#9933FF'),
+            silence: new THREE.Color('#333333'),
+        };
+        const STEM_HEX = {
+            drums:   '#FF3366',
+            bass:    '#FF6633',
+            vocals:  '#33CCFF',
+            other:   '#9933FF',
+            silence: '#333333',
+        };
+
         // Three.js setup
         const scene = new THREE.Scene();
         scene.background = new THREE.Color(0x000000);
-        
+
         const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 500);
         camera.position.set(40, 25, 40);
-        
+
         const renderer = new THREE.WebGLRenderer({ antialias: true });
         renderer.setSize(window.innerWidth, window.innerHeight);
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         document.getElementById('canvas-container').appendChild(renderer.domElement);
-        
+
         const controls = new THREE.OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
         controls.dampingFactor = 0.05;
@@ -245,201 +223,317 @@
         scene.add(light2);
 
         // State
-        let audioContext, audioBuffer, features = [], embedding = [], duration = 0, isPlaying = false;
-        let spheres = [], lineMesh;
+        let vizData = null;
+        let duration = 0, isPlaying = false;
+        let spheres = [], stemLines = {};
+        let stemPlayheads = {};  // stem -> { mesh, light, trail: [meshes], positions: [] }
+        let poppingspheres = [];
+        const TRAIL_COUNT = 12;
+        let stemLabelSprites = [];
+        let processing = false;
 
-        // Audio processing
-        async function processAudio(file) {
-            updateStatus('decoding audio...');
-            
-            const arrayBuffer = await file.arrayBuffer();
-            audioContext = new (window.AudioContext || window.webkitAudioContext)();
-            audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-            duration = audioBuffer.duration;
-            
-            updateStatus('extracting features...');
-            
-            const bufferSize = 2048;
-            const hopSize = 512;
-            const channelData = audioBuffer.getChannelData(0);
-            const sampleRate = audioBuffer.sampleRate;
-            
-            features = [];
-            
-            for (let i = 0; i < channelData.length - bufferSize; i += hopSize) {
-                const frame = channelData.slice(i, i + bufferSize);
-                
-                const f = Meyda.extract(['mfcc', 'spectralCentroid', 'rms', 'chroma'], frame, sampleRate);
-                
-                if (f && f.mfcc) {
-                    features.push({
-                        vector: [...f.mfcc, ...f.chroma],
-                        centroid: f.spectralCentroid || 0,
-                        rms: f.rms || 0
-                    });
-                }
-                
-                if (features.length % 200 === 0) {
-                    updateStatus(`extracting... ${Math.round((i / channelData.length) * 100)}%`);
-                    await new Promise(r => setTimeout(r, 0));
-                }
+        function createTextSprite(text, color, fontSize) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 256;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+            if (ctx.roundRect) {
+                ctx.beginPath();
+                ctx.roundRect(0, 0, 256, 64, 8);
+                ctx.fill();
+            } else {
+                ctx.fillRect(0, 0, 256, 64);
             }
-            
-            updateStatus(`UMAP on ${features.length} frames...`);
-            setTimeout(computeManifold, 100);
+
+            ctx.font = `bold ${fontSize || 24}px Courier New`;
+            ctx.fillStyle = color || '#ffffff';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text.toUpperCase(), 128, 32);
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.needsUpdate = true;
+
+            const material = new THREE.SpriteMaterial({
+                map: texture,
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.NormalBlending
+            });
+
+            const sprite = new THREE.Sprite(material);
+            sprite.scale.set(4, 1, 1);
+            return sprite;
         }
 
-        function computeManifold() {
-            if (!window.UMAPClass) {
-                updateStatus('waiting for UMAP...');
-                setTimeout(computeManifold, 500);
-                return;
+        function createStemLabels() {
+            removeStemLabels();
+            if (!vizData) return;
+
+            const frames = vizData.frames;
+            const stemSums = {};
+            const stemCounts = {};
+
+            for (const frame of frames) {
+                const s = frame.stem;
+                if (s === 'silence') continue;
+                if (!stemSums[s]) { stemSums[s] = [0, 0, 0]; stemCounts[s] = 0; }
+                stemSums[s][0] += frame.pos[0];
+                stemSums[s][1] += frame.pos[1];
+                stemSums[s][2] += frame.pos[2];
+                stemCounts[s]++;
             }
-            
-            const vectors = features.map(f => f.vector);
-            const umap = new window.UMAPClass({ nComponents: 3, minDist: 0.1, nNeighbors: 15 });
-            let raw = umap.fit(vectors);
-            
-            // Normalize embedding
-            const mins = [0,1,2].map(d => Math.min(...raw.map(p => p[d])));
-            const maxs = [0,1,2].map(d => Math.max(...raw.map(p => p[d])));
-            
-            embedding = raw.map(p => p.map((v, i) => {
-                const norm = (v - mins[i]) / (maxs[i] - mins[i] || 1);
-                return (norm - 0.5) * 40;
-            }));
-            
-            createVisualization();
-            updateStatus('ready');
-            document.getElementById('playBtn').classList.add('active');
-            document.getElementById('resetBtn').classList.add('active');
+
+            for (const stem of Object.keys(stemSums)) {
+                const n = stemCounts[stem];
+                if (n < 5) continue;
+                const cx = stemSums[stem][0] / n;
+                const cy = stemSums[stem][1] / n;
+                const cz = stemSums[stem][2] / n;
+
+                const sprite = createTextSprite(stem, STEM_HEX[stem] || '#ffffff', 22);
+                sprite.position.set(cx, cy + 4, cz);
+                scene.add(sprite);
+                stemLabelSprites.push(sprite);
+            }
+        }
+
+        function removeStemLabels() {
+            stemLabelSprites.forEach(s => scene.remove(s));
+            stemLabelSprites = [];
         }
 
         function createVisualization() {
-            // Clear previous
             spheres.forEach(s => scene.remove(s));
             spheres = [];
-            if (lineMesh) scene.remove(lineMesh);
+            Object.values(stemLines).forEach(sl => scene.remove(sl.mesh));
+            stemLines = {};
 
-            const count = embedding.length;
-            
-            // Get data ranges for normalization
-            const rmsValues = features.map(f => f.rms);
-            const centroidValues = features.map(f => f.centroid);
-            const maxRms = Math.max(...rmsValues) || 1;
-            const minCentroid = Math.min(...centroidValues);
-            const maxCentroid = Math.max(...centroidValues);
-            const centroidRange = maxCentroid - minCentroid || 1;
+            const frames = vizData.frames;
+            const count = frames.length;
+            duration = vizData.duration;
 
-            // Store normalization values for use during playback
-            window.vizData = { maxRms, minCentroid, centroidRange };
+            createStemLabels();
 
-            // Sphere geometry (shared)
             const sphereGeo = new THREE.SphereGeometry(1, 16, 16);
-            
-            // Pre-create all spheres but keep them invisible
+
             for (let i = 0; i < count; i++) {
-                const pos = embedding[i];
-                const rms = features[i].rms;
-                const centroid = features[i].centroid;
-                
-                const normRms = rms / maxRms;
-                const normCentroid = (centroid - minCentroid) / centroidRange;
-                
-                const size = 0.1 + normRms * 0.9;
-                const hue = 0.8 - normCentroid * 0.6;
-                const saturation = 0.85;
-                const lightness = 0.35 + normRms * 0.35;
-                
-                const color = new THREE.Color().setHSL(hue, saturation, lightness);
-                
+                const frame = frames[i];
+                const pos = frame.pos;
+                const rms = frame.rms;
+                const stem = frame.stem;
+
+                const size = stem === 'silence' ? 0.08 : (0.1 + rms * 0.9);
+                const color = STEM_COLORS[stem] || STEM_COLORS.silence;
+
                 const material = new THREE.MeshStandardMaterial({
                     color: color,
                     roughness: 0.4,
                     metalness: 0.1,
                     transparent: true,
-                    opacity: 0.15 + normRms * 0.85
+                    opacity: stem === 'silence' ? 0.1 : (0.15 + rms * 0.85)
                 });
-                
+
                 const sphere = new THREE.Mesh(sphereGeo, material);
                 sphere.position.set(pos[0], pos[1], pos[2]);
                 sphere.scale.setScalar(size);
-                sphere.visible = false; // Hidden initially
+                sphere.userData.targetScale = size;
+                sphere.visible = false;
                 scene.add(sphere);
                 spheres.push(sphere);
             }
-            
-            // Create line geometry with all positions but we'll update drawRange
-            const linePositions = new Float32Array(count * 3);
-            const lineColors = new Float32Array(count * 3);
-            
+
+            // Per-stem lines — group frame indices by stem, build a line for each
+            const stemFrameIndices = {};  // stem -> [original frame indices in time order]
             for (let i = 0; i < count; i++) {
-                linePositions[i * 3] = embedding[i][0];
-                linePositions[i * 3 + 1] = embedding[i][1];
-                linePositions[i * 3 + 2] = embedding[i][2];
-                
-                const normCentroid = (features[i].centroid - minCentroid) / centroidRange;
-                const normRms = features[i].rms / maxRms;
-                
-                const hue = 0.8 - normCentroid * 0.6;
-                const c = new THREE.Color().setHSL(hue, 0.7, 0.3 + normRms * 0.4);
-                
-                lineColors[i * 3] = c.r;
-                lineColors[i * 3 + 1] = c.g;
-                lineColors[i * 3 + 2] = c.b;
+                const stem = frames[i].stem;
+                if (!stemFrameIndices[stem]) stemFrameIndices[stem] = [];
+                stemFrameIndices[stem].push(i);
             }
-            
-            const lineGeo = new THREE.BufferGeometry();
-            lineGeo.setAttribute('position', new THREE.BufferAttribute(linePositions, 3));
-            lineGeo.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
-            lineGeo.setDrawRange(0, 0); // Draw nothing initially
-            
-            const lineMat = new THREE.LineBasicMaterial({
-                vertexColors: true,
-                transparent: true,
-                opacity: 0.5
-            });
-            
-            lineMesh = new THREE.Line(lineGeo, lineMat);
-            scene.add(lineMesh);
-            
-            // Track highest revealed index
-            window.revealedIndex = 0;
+
+            for (const stem of Object.keys(stemFrameIndices)) {
+                const indices = stemFrameIndices[stem];
+                const positions = new Float32Array(indices.length * 3);
+                for (let j = 0; j < indices.length; j++) {
+                    const pos = frames[indices[j]].pos;
+                    positions[j * 3]     = pos[0];
+                    positions[j * 3 + 1] = pos[1];
+                    positions[j * 3 + 2] = pos[2];
+                }
+                const geo = new THREE.BufferGeometry();
+                geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+                geo.setDrawRange(0, 0);
+                const color = STEM_COLORS[stem] || STEM_COLORS.silence;
+                const mesh = new THREE.Line(geo, new THREE.LineBasicMaterial({
+                    color: color, transparent: true, opacity: 0.4
+                }));
+                scene.add(mesh);
+                // Track which original frame indices map to this line's vertex indices
+                stemLines[stem] = { mesh, indices, revealed: 0 };
+            }
+
+            // Per-stem playheads + trails
+            for (const sp of Object.values(stemPlayheads)) {
+                scene.remove(sp.mesh);
+                scene.remove(sp.light);
+                sp.trail.forEach(m => scene.remove(m));
+            }
+            stemPlayheads = {};
+            poppingspheres = [];
+
+            const activeStems = Object.keys(stemFrameIndices).filter(s => s !== 'silence');
+            for (const stem of activeStems) {
+                const stemColor = STEM_COLORS[stem] || STEM_COLORS.silence;
+                // Brighter/whiter version for the playhead glow
+                const glowColor = new THREE.Color().lerpColors(stemColor, new THREE.Color(0xffffff), 0.4);
+
+                const mesh = new THREE.Mesh(
+                    new THREE.SphereGeometry(1, 24, 24),
+                    new THREE.MeshStandardMaterial({
+                        color: 0xffffff, emissive: stemColor, emissiveIntensity: 1.2,
+                        roughness: 0.2, metalness: 0.3, transparent: true, opacity: 0.85
+                    })
+                );
+                mesh.scale.setScalar(0.55);
+                mesh.visible = false;
+                scene.add(mesh);
+
+                const light = new THREE.PointLight(stemColor.getHex(), 0.8, 8);
+                light.visible = false;
+                scene.add(light);
+
+                const trail = [];
+                for (let i = 0; i < TRAIL_COUNT; i++) {
+                    const frac = i / TRAIL_COUNT;
+                    const trailMat = new THREE.MeshStandardMaterial({
+                        color: new THREE.Color().lerpColors(glowColor, stemColor, frac),
+                        emissive: new THREE.Color().lerpColors(stemColor, new THREE.Color(0x000000), frac),
+                        emissiveIntensity: 0.8 * (1 - frac),
+                        transparent: true, opacity: 0.5 * (1 - frac),
+                        blending: THREE.AdditiveBlending, depthWrite: false
+                    });
+                    const trailSphere = new THREE.Mesh(sphereGeo, trailMat);
+                    trailSphere.scale.setScalar(0.3 * (1 - frac) + 0.03 * frac);
+                    trailSphere.visible = false;
+                    scene.add(trailSphere);
+                    trail.push(trailSphere);
+                }
+
+                stemPlayheads[stem] = { mesh, light, trail, positions: [], lastIdx: -1 };
+            }
+
+            updateStatus('ready — press PLAY');
+            document.getElementById('playBtn').classList.add('active');
+            document.getElementById('resetBtn').classList.add('active');
         }
 
         // Animation
         let lastRevealedIndex = 0;
-        
+
         function animate() {
             requestAnimationFrame(animate);
-            
-            if (isPlaying && embedding.length > 0) {
+
+            if (isPlaying && vizData && spheres.length > 0) {
                 const audio = document.getElementById('audio');
                 const t = audio.currentTime;
-                
+                const frames = vizData.frames;
+
                 if (t >= duration - 0.05) {
                     isPlaying = false;
                     updateStatus('finished');
-                    // Reveal any remaining spheres
-                    for (let i = lastRevealedIndex; i < spheres.length; i++) {
-                        spheres[i].visible = true;
+                    for (let i = 0; i < spheres.length; i++) spheres[i].visible = true;
+                    for (const sl of Object.values(stemLines)) {
+                        sl.mesh.geometry.setDrawRange(0, sl.indices.length);
                     }
-                    lineMesh.geometry.setDrawRange(0, embedding.length);
+                    for (const sp of Object.values(stemPlayheads)) {
+                        sp.mesh.visible = false;
+                        sp.light.visible = false;
+                        sp.trail.forEach(m => m.visible = false);
+                    }
                 }
-                
-                const progress = t / duration;
-                const idx = Math.min(Math.floor(progress * embedding.length), embedding.length - 1);
-                
-                // Reveal spheres up to current index
-                for (let i = lastRevealedIndex; i <= idx; i++) {
-                    if (spheres[i]) spheres[i].visible = true;
+
+                // Reveal all frames whose time <= current audio time
+                let newestIdx = lastRevealedIndex;
+                for (let i = lastRevealedIndex; i < frames.length; i++) {
+                    if (frames[i].time > t) break;
+                    if (spheres[i] && !spheres[i].visible) {
+                        spheres[i].visible = true;
+                        const ts = spheres[i].userData.targetScale;
+                        spheres[i].scale.setScalar(ts * 2.5);
+                        poppingspheres.push({ index: i, targetScale: ts });
+                    }
+                    newestIdx = i;
                 }
-                lastRevealedIndex = idx;
-                
-                // Update line draw range
-                lineMesh.geometry.setDrawRange(0, idx + 1);
+                lastRevealedIndex = newestIdx;
+
+                // Update per-stem line draw ranges
+                for (const sl of Object.values(stemLines)) {
+                    // Count how many of this stem's frames have been revealed
+                    let drawCount = 0;
+                    for (let j = 0; j < sl.indices.length; j++) {
+                        if (sl.indices[j] <= newestIdx) drawCount = j + 1;
+                        else break;
+                    }
+                    sl.mesh.geometry.setDrawRange(0, drawCount);
+                }
+
+                // Per-stem playheads: find latest revealed frame for each stem
+                for (const [stem, sp] of Object.entries(stemPlayheads)) {
+                    const sl = stemLines[stem];
+                    if (!sl) continue;
+                    // Find the latest revealed index for this stem
+                    let latestFrameIdx = -1;
+                    for (let j = sl.indices.length - 1; j >= 0; j--) {
+                        if (sl.indices[j] <= newestIdx) {
+                            latestFrameIdx = sl.indices[j];
+                            break;
+                        }
+                    }
+                    if (latestFrameIdx >= 0 && latestFrameIdx !== sp.lastIdx) {
+                        sp.lastIdx = latestFrameIdx;
+                        const pos = frames[latestFrameIdx].pos;
+                        sp.mesh.position.set(pos[0], pos[1], pos[2]);
+                        sp.mesh.visible = true;
+                        sp.light.position.set(pos[0], pos[1], pos[2]);
+                        sp.light.visible = true;
+
+                        sp.positions.unshift(new THREE.Vector3(pos[0], pos[1], pos[2]));
+                        if (sp.positions.length > TRAIL_COUNT) sp.positions.length = TRAIL_COUNT;
+                    }
+                    // Update trail
+                    for (let i = 0; i < TRAIL_COUNT; i++) {
+                        if (i < sp.positions.length) {
+                            sp.trail[i].position.copy(sp.positions[i]);
+                            sp.trail[i].visible = true;
+                        } else {
+                            sp.trail[i].visible = false;
+                        }
+                    }
+                }
+            } else {
+                for (const sp of Object.values(stemPlayheads)) {
+                    sp.mesh.visible = false;
+                    sp.light.visible = false;
+                    sp.trail.forEach(m => m.visible = false);
+                }
             }
-            
+
+            // Pop animation
+            for (let i = poppingspheres.length - 1; i >= 0; i--) {
+                const p = poppingspheres[i];
+                const sphere = spheres[p.index];
+                const current = sphere.scale.x;
+                const target = p.targetScale;
+                const newScale = current + (target - current) * 0.08;
+                sphere.scale.setScalar(newScale);
+                if (Math.abs(newScale - target) < 0.005) {
+                    sphere.scale.setScalar(target);
+                    poppingspheres.splice(i, 1);
+                }
+            }
+
             controls.update();
             renderer.render(scene, camera);
         }
@@ -448,18 +542,71 @@
             document.getElementById('status').textContent = msg;
         }
 
-        // Event listeners
-        document.getElementById('fileInput').addEventListener('change', e => {
+        function showProgress(show, pct) {
+            const bar = document.getElementById('progress-bar');
+            const fill = document.getElementById('progress-fill');
+            bar.style.display = show ? 'block' : 'none';
+            if (pct !== undefined) fill.style.width = pct + '%';
+        }
+
+        // Upload audio → server processes → get back JSON + audio data URI
+        document.getElementById('fileInput').addEventListener('change', async e => {
             const file = e.target.files[0];
-            if (file) {
-                document.getElementById('audio').src = URL.createObjectURL(file);
-                processAudio(file);
+            if (!file || processing) return;
+
+            processing = true;
+            updateStatus('uploading & processing (this takes a few minutes)...');
+            showProgress(true, 10);
+
+            const formData = new FormData();
+            formData.append('audio', file);
+
+            // Animate progress bar while waiting
+            let fakePct = 10;
+            const progressInterval = setInterval(() => {
+                fakePct = Math.min(fakePct + 0.5, 90);
+                showProgress(true, fakePct);
+            }, 1000);
+
+            try {
+                const resp = await fetch('/process', {
+                    method: 'POST',
+                    body: formData,
+                });
+
+                clearInterval(progressInterval);
+                showProgress(true, 95);
+
+                if (!resp.ok) {
+                    const err = await resp.json();
+                    throw new Error(err.error || 'Server error');
+                }
+
+                const data = await resp.json();
+
+                // Set audio from the data URI the server sent back
+                const audio = document.getElementById('audio');
+                audio.src = data.audioDataUri;
+                delete data.audioDataUri;  // don't keep huge string in vizData
+
+                vizData = data;
+                duration = vizData.duration;
+
+                showProgress(true, 100);
+                setTimeout(() => showProgress(false), 500);
+
+                createVisualization();
+            } catch (err) {
+                clearInterval(progressInterval);
+                showProgress(false);
+                updateStatus('error: ' + err.message);
+            } finally {
+                processing = false;
             }
         });
 
         document.getElementById('playBtn').addEventListener('click', () => {
             const audio = document.getElementById('audio');
-            if (audioContext?.state === 'suspended') audioContext.resume();
             audio.play();
             isPlaying = true;
             updateStatus('playing...');
@@ -471,10 +618,24 @@
             audio.pause();
             isPlaying = false;
             lastRevealedIndex = 0;
-            
-            // Hide all spheres and reset line
-            spheres.forEach(s => s.visible = false);
-            if (lineMesh) lineMesh.geometry.setDrawRange(0, 0);
+
+            spheres.forEach(s => {
+                s.visible = false;
+                s.scale.setScalar(s.userData.targetScale);
+            });
+            for (const sl of Object.values(stemLines)) {
+                sl.mesh.geometry.setDrawRange(0, 0);
+            }
+
+            for (const sp of Object.values(stemPlayheads)) {
+                sp.mesh.visible = false;
+                sp.light.visible = false;
+                sp.trail.forEach(m => m.visible = false);
+                sp.positions = [];
+                sp.lastIdx = -1;
+            }
+            poppingspheres = [];
+
             updateStatus('ready');
         });
 
@@ -485,11 +646,11 @@
         });
 
         animate();
-        
+
         // Intro camera rotation
         let introTime = 0;
         function intro() {
-            if (!embedding.length) {
+            if (!vizData || spheres.length === 0) {
                 introTime += 0.008;
                 camera.position.x = Math.sin(introTime) * 50;
                 camera.position.z = Math.cos(introTime) * 50;
