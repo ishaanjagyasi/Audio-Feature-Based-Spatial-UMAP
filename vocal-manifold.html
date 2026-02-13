@@ -163,6 +163,36 @@
             border-radius: 2px;
         }
 
+        #chord-display {
+            font-size: 18px;
+            font-weight: bold;
+            color: #0ff;
+            padding: 0 0 6px 0;
+            letter-spacing: 2px;
+            min-height: 24px;
+        }
+        #dissonance-row {
+            position: relative;
+            height: 20px;
+            margin-bottom: 6px;
+        }
+        #dissonance-canvas {
+            width: 100%;
+            height: 20px;
+            border-radius: 2px;
+            display: block;
+        }
+        #dissonance-playhead {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 2px;
+            height: 20px;
+            background: #fff;
+            pointer-events: none;
+            transition: left 0.05s linear;
+        }
+
         #legend {
             position: fixed;
             bottom: 60px;
@@ -241,6 +271,11 @@
     </div>
 
     <div id="timeline">
+        <div id="chord-display"></div>
+        <div id="dissonance-row">
+            <canvas id="dissonance-canvas"></canvas>
+            <div id="dissonance-playhead"></div>
+        </div>
         <div id="timeline-row">
             <span id="time-current">0:00</span>
             <input type="range" id="scrubber" min="0" max="1000" value="0" step="1">
@@ -629,6 +664,11 @@
             document.getElementById('time-current').textContent = '0:00';
             scrubber.value = 0;
 
+            // Render harmonic analysis displays
+            renderDissonanceHeatmap();
+            updateChordDisplay(0);
+            updateDissonancePlayhead(0);
+
             updateStatus('ready — press PLAY');
             document.getElementById('playBtn').classList.add('active');
             document.getElementById('pauseBtn').classList.add('active');
@@ -734,8 +774,13 @@
                 }
             }
 
-            // Update timeline scrubber position
-            if (isPlaying) updateTimeline();
+            // Update timeline scrubber position + harmonic displays
+            if (isPlaying) {
+                updateTimeline();
+                const ct = getCurrentTime();
+                updateChordDisplay(ct);
+                updateDissonancePlayhead(ct);
+            }
 
             controls.update();
             renderer.render(scene, camera);
@@ -750,6 +795,69 @@
             const fill = document.getElementById('progress-fill');
             bar.style.display = show ? 'block' : 'none';
             if (pct !== undefined) fill.style.width = pct + '%';
+        }
+
+        // --- Chord + Dissonance helpers ---
+        function lookupChord(time) {
+            if (!vizData || !vizData.chords || vizData.chords.length === 0) return null;
+            const chords = vizData.chords;
+            // Binary search for the segment containing `time`
+            let lo = 0, hi = chords.length - 1;
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (time < chords[mid].start) hi = mid - 1;
+                else if (time >= chords[mid].end) lo = mid + 1;
+                else return chords[mid];
+            }
+            return null;
+        }
+
+        function updateChordDisplay(time) {
+            const el = document.getElementById('chord-display');
+            const seg = lookupChord(time);
+            if (seg) {
+                el.textContent = seg.chord;
+                // Dim if low confidence
+                el.style.opacity = 0.4 + seg.confidence * 0.6;
+            } else {
+                el.textContent = '';
+            }
+        }
+
+        function renderDissonanceHeatmap() {
+            const canvas = document.getElementById('dissonance-canvas');
+            if (!vizData || !vizData.dissonance || vizData.dissonance.length === 0) {
+                canvas.width = 0;
+                return;
+            }
+            const segments = vizData.dissonance;
+            const rect = canvas.parentElement.getBoundingClientRect();
+            const w = Math.floor(rect.width) || 600;
+            const h = 20;
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+
+            // Draw one solid color block per chord segment
+            for (const seg of segments) {
+                const x0 = Math.floor((seg.start / duration) * w);
+                const x1 = Math.ceil((seg.end / duration) * w);
+                const val = seg.value;
+
+                // Green (consonant) → Yellow → Red (dissonant)
+                const r = Math.round(val <= 0.5 ? val * 2 * 255 : 255);
+                const g = Math.round(val <= 0.5 ? 255 : (1 - (val - 0.5) * 2) * 255);
+                ctx.fillStyle = `rgb(${r},${g},0)`;
+                ctx.fillRect(x0, 0, Math.max(x1 - x0, 1), h);
+            }
+        }
+
+        function updateDissonancePlayhead(time) {
+            const el = document.getElementById('dissonance-playhead');
+            if (!vizData || duration <= 0) { el.style.left = '0px'; return; }
+            const frac = time / duration;
+            const parent = el.parentElement;
+            el.style.left = (frac * parent.offsetWidth) + 'px';
         }
 
         // --- Timeline / scrubber ---
@@ -816,6 +924,10 @@
             // Update scrubber position
             scrubber.value = duration > 0 ? (time / duration) * 1000 : 0;
             document.getElementById('time-current').textContent = formatTime(time);
+
+            // Update harmonic displays
+            updateChordDisplay(time);
+            updateDissonancePlayhead(time);
         }
 
         scrubber.addEventListener('input', () => {
@@ -978,6 +1090,7 @@
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
             renderer.setSize(window.innerWidth, window.innerHeight);
+            if (vizData) renderDissonanceHeatmap();
         });
 
         animate();

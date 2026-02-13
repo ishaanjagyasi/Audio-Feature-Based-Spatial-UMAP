@@ -24,6 +24,7 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+from scipy.signal import find_peaks
 import umap
 
 
@@ -81,6 +82,203 @@ def compute_umap(vectors: np.ndarray) -> np.ndarray:
     return raw
 
 
+# --- Chord detection via template matching ---
+
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+# 24 chord templates: 12 major + 12 minor triads as pitch-class profiles
+CHORD_TEMPLATES = {}
+for i, note in enumerate(NOTE_NAMES):
+    # Major triad: root, major third (+4), fifth (+7)
+    major = np.zeros(12)
+    major[i] = 1.0
+    major[(i + 4) % 12] = 1.0
+    major[(i + 7) % 12] = 1.0
+    CHORD_TEMPLATES[note] = major
+    # Minor triad: root, minor third (+3), fifth (+7)
+    minor = np.zeros(12)
+    minor[i] = 1.0
+    minor[(i + 3) % 12] = 1.0
+    minor[(i + 7) % 12] = 1.0
+    CHORD_TEMPLATES[note + "m"] = minor
+
+# Psychoacoustic dissonance weights per interval (semitones 0-11), Plomp-Levelt inspired
+# 0=unison, 1=m2, 2=M2, 3=m3, 4=M3, 5=P4, 6=tritone, 7=P5, 8=m6, 9=M6, 10=m7, 11=M7
+INTERVAL_DISSONANCE = np.array([
+    0.0,   # unison
+    1.0,   # minor 2nd (most dissonant)
+    0.5,   # major 2nd
+    0.3,   # minor 3rd
+    0.2,   # major 3rd
+    0.1,   # perfect 4th
+    0.9,   # tritone
+    0.05,  # perfect 5th
+    0.3,   # minor 6th
+    0.2,   # major 6th
+    0.5,   # minor 7th
+    0.7,   # major 7th
+])
+
+
+def detect_chord_onsets(chroma: np.ndarray, sr: int, hop_length: int,
+                        min_dur: float = 0.4) -> list[int]:
+    """Harmonic Change Detection Function: cosine distance between successive
+    smoothed chroma frames. Peaks = chord change points."""
+    n_frames = chroma.shape[1]
+
+    # L2-normalize raw chroma first so we work with pitch-class distributions
+    norms_raw = np.linalg.norm(chroma, axis=0, keepdims=True)
+    norms_raw[norms_raw < 1e-6] = 1.0
+    chroma_norm = chroma / norms_raw
+
+    # Smooth chroma with a ~0.15s window before computing flux
+    sw = max(3, int(0.15 * sr / hop_length)) | 1  # ensure odd
+    kernel = np.ones(sw) / sw
+    chroma_s = np.apply_along_axis(
+        lambda row: np.convolve(row, kernel, mode="same"), axis=1, arr=chroma_norm
+    )
+    # Re-normalize after smoothing
+    norms = np.linalg.norm(chroma_s, axis=0, keepdims=True)
+    norms[norms < 1e-6] = 1.0
+    chroma_s /= norms
+
+    # Cosine distance between successive frames
+    hcdf = np.zeros(n_frames)
+    for i in range(1, n_frames):
+        dot = np.dot(chroma_s[:, i], chroma_s[:, i - 1])
+        hcdf[i] = 1.0 - np.clip(dot, -1.0, 1.0)
+
+    # Smooth the HCDF itself to avoid spurious micro-peaks
+    hcdf_smooth = np.convolve(hcdf, np.ones(7) / 7, mode="same")
+
+    # Peak-pick with minimum distance = min_dur in frames
+    min_dist = max(1, int(min_dur * sr / hop_length))
+    # Adaptive threshold: mean + 1 std of the HCDF
+    threshold = float(np.mean(hcdf_smooth) + np.std(hcdf_smooth))
+    peaks, _ = find_peaks(hcdf_smooth, distance=min_dist, height=threshold)
+
+    # Always include frame 0 as first onset
+    onsets = [0] + sorted(peaks.tolist())
+    return onsets
+
+
+def detect_chords(chroma: np.ndarray, sr: int, hop_length: int) -> list[dict]:
+    """Onset-based chord detection: find chord boundaries via HCDF, then
+    classify each segment by aggregating chroma and template matching."""
+    n_frames = chroma.shape[1]
+    template_names = list(CHORD_TEMPLATES.keys())
+    template_matrix = np.array([CHORD_TEMPLATES[n] for n in template_names])
+    t_norms = np.linalg.norm(template_matrix, axis=1, keepdims=True)
+    t_norms[t_norms < 1e-6] = 1.0
+    template_normed = template_matrix / t_norms
+
+    onsets = detect_chord_onsets(chroma, sr, hop_length)
+    # Add end-of-track as a sentinel
+    boundaries = onsets + [n_frames]
+
+    segments = []
+    for k in range(len(boundaries) - 1):
+        start_f = boundaries[k]
+        end_f = boundaries[k + 1]
+        if end_f <= start_f:
+            continue
+
+        # Aggregate chroma across the segment
+        seg_chroma = chroma[:, start_f:end_f].mean(axis=1)
+        norm = np.linalg.norm(seg_chroma)
+        if norm < 1e-6:
+            chord_name = "N"
+            confidence = 0.0
+        else:
+            seg_normed = seg_chroma / norm
+            sims = template_normed @ seg_normed
+            best = int(np.argmax(sims))
+            chord_name = template_names[best]
+            confidence = round(float(sims[best]), 3)
+
+        start_time = round(float(start_f * hop_length / sr), 3)
+        end_time = round(float(end_f * hop_length / sr), 3)
+        segments.append({
+            "chord": chord_name,
+            "start": start_time,
+            "end": end_time,
+            "confidence": confidence,
+        })
+
+    return segments
+
+
+def compute_dissonance_per_chord(chroma: np.ndarray, chords: list[dict],
+                                 sr: int, hop_length: int) -> list[dict]:
+    """Compute one dissonance value per chord segment by aggregating chroma
+    across the segment and applying Plomp-Levelt interval weights.
+    This produces stable values that change only when the chord changes."""
+    result = []
+
+    for seg in chords:
+        start_f = int(round(seg["start"] * sr / hop_length))
+        end_f = int(round(seg["end"] * sr / hop_length))
+        end_f = min(end_f, chroma.shape[1])
+
+        if end_f <= start_f:
+            result.append({
+                "start": seg["start"],
+                "end": seg["end"],
+                "chord": seg["chord"],
+                "value": 0.0,
+            })
+            continue
+
+        # Average the chroma across the whole segment → one pitch-class profile
+        seg_chroma = chroma[:, start_f:end_f].mean(axis=1)
+
+        # Compute dissonance from the aggregated profile
+        score = 0.0
+        for a in range(12):
+            for b in range(a + 1, 12):
+                interval = (b - a) % 12
+                score += seg_chroma[a] * seg_chroma[b] * INTERVAL_DISSONANCE[interval]
+
+        result.append({
+            "start": seg["start"],
+            "end": seg["end"],
+            "chord": seg["chord"],
+            "value": score,
+        })
+
+    # Normalize using 95th percentile
+    if result:
+        vals = np.array([r["value"] for r in result])
+        p95 = np.percentile(vals, 95) if len(vals) > 0 else 1.0
+        if p95 > 0:
+            vals /= p95
+        vals = np.clip(vals, 0.0, 1.0)
+        for i, r in enumerate(result):
+            r["value"] = round(float(vals[i]), 4)
+
+    return result
+
+
+def analyze_harmony(stem_paths: dict, sr: int) -> tuple[list[dict], list[dict]]:
+    """Run chord detection + dissonance on combined other+bass stems."""
+    print("  [*] Harmonic analysis (other + bass)...")
+    y_other, _ = librosa.load(stem_paths["other"], sr=sr, mono=True)
+    y_bass, _ = librosa.load(stem_paths["bass"], sr=sr, mono=True)
+
+    # Mix to same length
+    min_len = min(len(y_other), len(y_bass))
+    y_mix = y_other[:min_len] + y_bass[:min_len]
+
+    # chroma_cqt: CQT-based chromagram, good for harmonic content
+    chroma = librosa.feature.chroma_cqt(y=y_mix, sr=sr, hop_length=HOP_SIZE)
+
+    chords = detect_chords(chroma, sr, HOP_SIZE)
+    dissonance = compute_dissonance_per_chord(chroma, chords, sr, HOP_SIZE)
+
+    print(f"    {len(chords)} chord segments, {len(dissonance)} dissonance entries")
+    return chords, dissonance
+
+
 def process_audio(audio_path: Path, sr: int = 44100) -> dict:
     # 1. Separate with Demucs — rotate stems: latest → previous, delete old previous
     stems_root = Path(__file__).parent / "stems"
@@ -120,6 +318,9 @@ def process_audio(audio_path: Path, sr: int = 44100) -> dict:
     all_centroids = np.array(all_centroids)
     all_rms = np.array(all_rms)
 
+    # Run harmonic analysis on other + bass stems
+    chords, dissonance = analyze_harmony(stem_paths, sr)
+
     print(f"  [3/4] {len(all_vectors)} active frames across all stems")
 
     # Normalize centroid and RMS globally
@@ -157,6 +358,8 @@ def process_audio(audio_path: Path, sr: int = 44100) -> dict:
         "sampleRate": sr,
         "stems": STEMS,
         "frames": frames,
+        "chords": chords,
+        "dissonance": dissonance,
     }
 
 

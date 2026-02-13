@@ -2,3 +2,4 @@ demucs
 librosa
 umap-learn
 numpy
+scipy
