@@ -30,7 +30,7 @@ import umap
 FRAME_SIZE = 2048
 HOP_SIZE = 512
 STEMS = ["drums", "bass", "vocals", "other"]
-SILENCE_THRESHOLD = 1e-4
+SILENCE_THRESHOLD = 0.01  # noise gate: filters out quiet separation artifacts
 PORT = 8765
 
 
@@ -162,10 +162,17 @@ def process_audio(audio_path: Path, sr: int = 44100) -> dict:
 
 class VizHandler(http.server.BaseHTTPRequestHandler):
     html_path = None
+    stem_paths = {}  # populated after processing, e.g. {"drums": Path(...), ...}
 
     def do_GET(self):
         if self.path == "/" or self.path == "/index.html":
             self._serve_file(self.html_path, "text/html")
+        elif self.path.startswith("/stem/"):
+            stem_name = self.path[6:]  # e.g. "drums"
+            if stem_name in self.stem_paths:
+                self._serve_file(self.stem_paths[stem_name], "audio/wav")
+            else:
+                self.send_error(404, f"Stem '{stem_name}' not found")
         else:
             self.send_error(404)
 
@@ -208,6 +215,13 @@ class VizHandler(http.server.BaseHTTPRequestHandler):
         print(f"\nProcessing: {filename}")
         try:
             result = process_audio(tmp_path)
+            # Store stem paths so /stem/<name> routes work
+            stems_latest = Path(__file__).parent / "stems" / "latest"
+            for stem in STEMS:
+                # Find the stem wav inside the htdemucs output
+                stem_files = list(stems_latest.rglob(f"{stem}.wav"))
+                if stem_files:
+                    VizHandler.stem_paths[stem] = stem_files[0]
 
             with open(tmp_path, "rb") as f:
                 audio_b64 = base64.b64encode(f.read()).decode("ascii")
@@ -256,15 +270,41 @@ class VizHandler(http.server.BaseHTTPRequestHandler):
 
     def _serve_file(self, file_path, content_type):
         try:
+            import os
+            file_size = os.path.getsize(file_path)
+        except (FileNotFoundError, OSError):
+            self.send_error(404)
+            return
+
+        # Support Range requests so browsers can seek in audio files
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+            ranges = range_header[6:].split("-")
+            start = int(ranges[0]) if ranges[0] else 0
+            end = int(ranges[1]) if ranges[1] else file_size - 1
+            end = min(end, file_size - 1)
+            length = end - start + 1
+
+            with open(file_path, "rb") as f:
+                f.seek(start)
+                content = f.read(length)
+
+            self.send_response(206)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", length)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(content)
+        else:
             with open(file_path, "rb") as f:
                 content = f.read()
             self.send_response(200)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", len(content))
+            self.send_header("Content-Length", file_size)
+            self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             self.wfile.write(content)
-        except FileNotFoundError:
-            self.send_error(404)
 
     def _send_json(self, data, status=200):
         body = json.dumps(data).encode()

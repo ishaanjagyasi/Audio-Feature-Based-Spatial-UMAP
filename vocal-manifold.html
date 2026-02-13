@@ -70,6 +70,12 @@
             color: #888;
             margin-top: 10px;
         }
+        #solo-indicator {
+            font-size: 11px;
+            color: #0ff;
+            margin-top: 6px;
+            display: none;
+        }
         #progress-bar {
             width: 100%;
             height: 3px;
@@ -100,9 +106,66 @@
         }
         audio { display: none; }
 
+        #timeline {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            z-index: 20;
+            background: rgba(0, 0, 0, 0.9);
+            padding: 10px 20px 14px 20px;
+            border-top: 1px solid #222;
+            display: none;
+        }
+        #timeline-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        #time-current, #time-total {
+            font-size: 11px;
+            color: #888;
+            min-width: 42px;
+            font-variant-numeric: tabular-nums;
+        }
+        #time-current { text-align: right; }
+        #time-total { text-align: left; }
+        #scrubber {
+            flex: 1;
+            -webkit-appearance: none;
+            appearance: none;
+            height: 4px;
+            background: #222;
+            border-radius: 2px;
+            outline: none;
+            cursor: pointer;
+        }
+        #scrubber::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: #0ff;
+            cursor: pointer;
+            border: none;
+        }
+        #scrubber::-moz-range-thumb {
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: #0ff;
+            cursor: pointer;
+            border: none;
+        }
+        #scrubber::-webkit-slider-runnable-track {
+            height: 4px;
+            border-radius: 2px;
+        }
+
         #legend {
             position: fixed;
-            bottom: 20px;
+            bottom: 60px;
             left: 20px;
             z-index: 10;
             background: rgba(0, 0, 0, 0.85);
@@ -122,6 +185,10 @@
             display: flex;
             align-items: center;
             margin: 6px 0;
+            cursor: pointer;
+        }
+        .legend-item:hover span {
+            color: #fff;
         }
         .legend-swatch {
             width: 12px;
@@ -140,43 +207,50 @@
         <h1>Vocal Manifold</h1>
         <input type="file" id="fileInput" accept="audio/*">
         <button id="playBtn">PLAY</button>
+        <button id="pauseBtn">PAUSE</button>
         <button id="resetBtn">RESET</button>
         <div id="status">upload an audio file to begin</div>
+        <div id="solo-indicator"></div>
         <div id="progress-bar"><div id="progress-fill"></div></div>
         <div class="param">
             <div><span class="label">Position:</span> UMAP(MFCC+Chroma)</div>
             <div><span class="label">Color:</span> Stem (source)</div>
             <div><span class="label">Size:</span> RMS Energy</div>
-            <div><span class="label">Opacity:</span> RMS Energy</div>
+            <div><span class="label">Click:</span> Solo stem</div>
         </div>
     </div>
 
     <div id="legend">
-        <h2>Stems</h2>
-        <div class="legend-item">
+        <h2>Stems (click to solo)</h2>
+        <div class="legend-item" data-stem="drums">
             <div class="legend-swatch" style="background: #FF3366;"></div>
             <span>Drums</span>
         </div>
-        <div class="legend-item">
+        <div class="legend-item" data-stem="bass">
             <div class="legend-swatch" style="background: #FF6633;"></div>
             <span>Bass</span>
         </div>
-        <div class="legend-item">
+        <div class="legend-item" data-stem="vocals">
             <div class="legend-swatch" style="background: #33CCFF;"></div>
             <span>Vocals</span>
         </div>
-        <div class="legend-item">
+        <div class="legend-item" data-stem="other">
             <div class="legend-swatch" style="background: #9933FF;"></div>
             <span>Other</span>
         </div>
-        <div class="legend-item">
-            <div class="legend-swatch" style="background: #333333;"></div>
-            <span>Silence</span>
+    </div>
+
+    <div id="timeline">
+        <div id="timeline-row">
+            <span id="time-current">0:00</span>
+            <input type="range" id="scrubber" min="0" max="1000" value="0" step="1">
+            <span id="time-total">0:00</span>
         </div>
     </div>
 
     <div id="canvas-container"></div>
     <audio id="audio"></audio>
+    <audio id="stemAudio"></audio>
 
     <script>
         // Stem color map
@@ -194,6 +268,7 @@
             other:   '#9933FF',
             silence: '#333333',
         };
+        const GREY_COLOR = new THREE.Color('#222222');
 
         // Three.js setup
         const scene = new THREE.Scene();
@@ -222,15 +297,25 @@
         light2.position.set(-30, -20, -30);
         scene.add(light2);
 
+        // Raycaster for click detection
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
         // State
         let vizData = null;
+        let originalAudioSrc = null;  // store the mix audio data URI
         let duration = 0, isPlaying = false;
         let spheres = [], stemLines = {};
-        let stemPlayheads = {};  // stem -> { mesh, light, trail: [meshes], positions: [] }
         let poppingspheres = [];
-        const TRAIL_COUNT = 12;
         let stemLabelSprites = [];
         let processing = false;
+
+        // Solo state
+        let soloStem = null;  // null = all stems, "drums"/"bass"/"vocals"/"other" = soloed
+        let soloPlayhead = null;  // { mesh, light }
+        const SOLO_TRAIL_COUNT = 10;
+        let soloTrail = [];
+        let soloTrailPositions = [];
 
         function createTextSprite(text, color, fontSize) {
             const canvas = document.createElement('canvas');
@@ -295,6 +380,7 @@
 
                 const sprite = createTextSprite(stem, STEM_HEX[stem] || '#ffffff', 22);
                 sprite.position.set(cx, cy + 4, cz);
+                sprite.userData.stem = stem;
                 scene.add(sprite);
                 stemLabelSprites.push(sprite);
             }
@@ -305,11 +391,169 @@
             stemLabelSprites = [];
         }
 
+        // --- Solo mode ---
+        function enterSolo(stem) {
+            if (soloStem === stem) {
+                exitSolo();
+                return;
+            }
+            soloStem = stem;
+            const frames = vizData.frames;
+            const stemColor = STEM_COLORS[stem];
+
+            // Grey out non-soloed spheres, restore soloed ones
+            for (let i = 0; i < spheres.length; i++) {
+                const s = spheres[i];
+                const frameStem = frames[i].stem;
+                if (frameStem === stem) {
+                    s.material.color.copy(stemColor);
+                    s.material.opacity = s.userData.originalOpacity;
+                } else {
+                    s.material.color.copy(GREY_COLOR);
+                    s.material.opacity = 0.05;
+                }
+            }
+
+            // Grey out non-soloed lines, restore soloed
+            for (const [name, sl] of Object.entries(stemLines)) {
+                if (name === stem) {
+                    sl.mesh.material.color.copy(stemColor);
+                    sl.mesh.material.opacity = 0.4;
+                } else {
+                    sl.mesh.material.color.copy(GREY_COLOR);
+                    sl.mesh.material.opacity = 0.03;
+                }
+            }
+
+            // Update stem labels
+            for (const sprite of stemLabelSprites) {
+                sprite.material.opacity = sprite.userData.stem === stem ? 1.0 : 0.15;
+            }
+
+            // Create solo playhead
+            removeSoloPlayhead();
+            const sphereGeo = new THREE.SphereGeometry(1, 24, 24);
+            soloPlayhead = {
+                mesh: new THREE.Mesh(sphereGeo, new THREE.MeshStandardMaterial({
+                    color: 0xffffff, emissive: stemColor, emissiveIntensity: 1.5,
+                    roughness: 0.2, metalness: 0.3, transparent: true, opacity: 0.9
+                })),
+                light: new THREE.PointLight(stemColor.getHex(), 1.0, 10),
+                lastIdx: -1,
+            };
+            soloPlayhead.mesh.scale.setScalar(0.6);
+            soloPlayhead.mesh.visible = false;
+            soloPlayhead.light.visible = false;
+            scene.add(soloPlayhead.mesh);
+            scene.add(soloPlayhead.light);
+
+            // Solo trail
+            soloTrailPositions = [];
+            for (let i = 0; i < SOLO_TRAIL_COUNT; i++) {
+                const frac = i / SOLO_TRAIL_COUNT;
+                const mat = new THREE.MeshStandardMaterial({
+                    color: new THREE.Color().lerpColors(new THREE.Color(0xffffff), stemColor, frac),
+                    emissive: new THREE.Color().lerpColors(stemColor, new THREE.Color(0x000000), frac),
+                    emissiveIntensity: 0.8 * (1 - frac),
+                    transparent: true, opacity: 0.4 * (1 - frac),
+                    blending: THREE.AdditiveBlending, depthWrite: false
+                });
+                const m = new THREE.Mesh(sphereGeo, mat);
+                m.scale.setScalar(0.3 * (1 - frac) + 0.03 * frac);
+                m.visible = false;
+                scene.add(m);
+                soloTrail.push(m);
+            }
+
+            // DAW-style solo: mix keeps playing (muted), stem plays alongside in sync
+            const audio = document.getElementById('audio');
+            const stemAudio = document.getElementById('stemAudio');
+
+            audio.muted = true;
+
+            // Always load stem fresh to avoid stale state
+            stemAudio.pause();
+            stemAudio.src = `/stem/${stem}`;
+            stemAudio.load();
+
+            function syncAndPlay() {
+                stemAudio.currentTime = audio.currentTime;
+                if (isPlaying) {
+                    stemAudio.play().catch(() => {});
+                }
+            }
+
+            // Try to sync once enough data is loaded
+            if (stemAudio.readyState >= 3) {
+                syncAndPlay();
+            } else {
+                stemAudio.addEventListener('canplaythrough', function handler() {
+                    stemAudio.removeEventListener('canplaythrough', handler);
+                    syncAndPlay();
+                });
+            }
+
+            document.getElementById('solo-indicator').style.display = 'block';
+            document.getElementById('solo-indicator').textContent = `SOLO: ${stem.toUpperCase()} (click again to unsolo)`;
+            document.getElementById('solo-indicator').style.color = STEM_HEX[stem];
+        }
+
+        function exitSolo() {
+            soloStem = null;
+            const frames = vizData.frames;
+
+            // Restore all sphere colors
+            for (let i = 0; i < spheres.length; i++) {
+                const s = spheres[i];
+                const frameStem = frames[i].stem;
+                s.material.color.copy(STEM_COLORS[frameStem] || STEM_COLORS.silence);
+                s.material.opacity = s.userData.originalOpacity;
+            }
+
+            // Restore line colors
+            for (const [name, sl] of Object.entries(stemLines)) {
+                sl.mesh.material.color.copy(STEM_COLORS[name] || STEM_COLORS.silence);
+                sl.mesh.material.opacity = 0.4;
+            }
+
+            // Restore labels
+            for (const sprite of stemLabelSprites) {
+                sprite.material.opacity = 1.0;
+            }
+
+            // Remove solo playhead
+            removeSoloPlayhead();
+
+            // DAW-style unsolo: unmute mix, stop stem
+            const stemAudio = document.getElementById('stemAudio');
+            const audio = document.getElementById('audio');
+
+            stemAudio.pause();
+            stemAudio.src = '';
+            audio.muted = false;
+
+            document.getElementById('solo-indicator').style.display = 'none';
+        }
+
+        function removeSoloPlayhead() {
+            if (soloPlayhead) {
+                scene.remove(soloPlayhead.mesh);
+                scene.remove(soloPlayhead.light);
+                soloPlayhead = null;
+            }
+            soloTrail.forEach(m => scene.remove(m));
+            soloTrail = [];
+            soloTrailPositions = [];
+        }
+
         function createVisualization() {
             spheres.forEach(s => scene.remove(s));
             spheres = [];
             Object.values(stemLines).forEach(sl => scene.remove(sl.mesh));
             stemLines = {};
+            removeSoloPlayhead();
+            soloStem = null;
+            document.getElementById('solo-indicator').style.display = 'none';
 
             const frames = vizData.frames;
             const count = frames.length;
@@ -327,26 +571,30 @@
 
                 const size = stem === 'silence' ? 0.08 : (0.1 + rms * 0.9);
                 const color = STEM_COLORS[stem] || STEM_COLORS.silence;
+                const opacity = stem === 'silence' ? 0.1 : (0.15 + rms * 0.85);
 
                 const material = new THREE.MeshStandardMaterial({
                     color: color,
                     roughness: 0.4,
                     metalness: 0.1,
                     transparent: true,
-                    opacity: stem === 'silence' ? 0.1 : (0.15 + rms * 0.85)
+                    opacity: opacity
                 });
 
                 const sphere = new THREE.Mesh(sphereGeo, material);
                 sphere.position.set(pos[0], pos[1], pos[2]);
                 sphere.scale.setScalar(size);
                 sphere.userData.targetScale = size;
+                sphere.userData.stem = stem;
+                sphere.userData.frameIndex = i;
+                sphere.userData.originalOpacity = opacity;
                 sphere.visible = false;
                 scene.add(sphere);
                 spheres.push(sphere);
             }
 
-            // Per-stem lines — group frame indices by stem, build a line for each
-            const stemFrameIndices = {};  // stem -> [original frame indices in time order]
+            // Per-stem lines
+            const stemFrameIndices = {};
             for (let i = 0; i < count; i++) {
                 const stem = frames[i].stem;
                 if (!stemFrameIndices[stem]) stemFrameIndices[stem] = [];
@@ -370,63 +618,26 @@
                     color: color, transparent: true, opacity: 0.4
                 }));
                 scene.add(mesh);
-                // Track which original frame indices map to this line's vertex indices
                 stemLines[stem] = { mesh, indices, revealed: 0 };
             }
 
-            // Per-stem playheads + trails
-            for (const sp of Object.values(stemPlayheads)) {
-                scene.remove(sp.mesh);
-                scene.remove(sp.light);
-                sp.trail.forEach(m => scene.remove(m));
-            }
-            stemPlayheads = {};
             poppingspheres = [];
 
-            const activeStems = Object.keys(stemFrameIndices).filter(s => s !== 'silence');
-            for (const stem of activeStems) {
-                const stemColor = STEM_COLORS[stem] || STEM_COLORS.silence;
-                // Brighter/whiter version for the playhead glow
-                const glowColor = new THREE.Color().lerpColors(stemColor, new THREE.Color(0xffffff), 0.4);
-
-                const mesh = new THREE.Mesh(
-                    new THREE.SphereGeometry(1, 24, 24),
-                    new THREE.MeshStandardMaterial({
-                        color: 0xffffff, emissive: stemColor, emissiveIntensity: 1.2,
-                        roughness: 0.2, metalness: 0.3, transparent: true, opacity: 0.85
-                    })
-                );
-                mesh.scale.setScalar(0.55);
-                mesh.visible = false;
-                scene.add(mesh);
-
-                const light = new THREE.PointLight(stemColor.getHex(), 0.8, 8);
-                light.visible = false;
-                scene.add(light);
-
-                const trail = [];
-                for (let i = 0; i < TRAIL_COUNT; i++) {
-                    const frac = i / TRAIL_COUNT;
-                    const trailMat = new THREE.MeshStandardMaterial({
-                        color: new THREE.Color().lerpColors(glowColor, stemColor, frac),
-                        emissive: new THREE.Color().lerpColors(stemColor, new THREE.Color(0x000000), frac),
-                        emissiveIntensity: 0.8 * (1 - frac),
-                        transparent: true, opacity: 0.5 * (1 - frac),
-                        blending: THREE.AdditiveBlending, depthWrite: false
-                    });
-                    const trailSphere = new THREE.Mesh(sphereGeo, trailMat);
-                    trailSphere.scale.setScalar(0.3 * (1 - frac) + 0.03 * frac);
-                    trailSphere.visible = false;
-                    scene.add(trailSphere);
-                    trail.push(trailSphere);
-                }
-
-                stemPlayheads[stem] = { mesh, light, trail, positions: [], lastIdx: -1 };
-            }
+            // Show timeline
+            document.getElementById('timeline').style.display = 'block';
+            document.getElementById('time-total').textContent = formatTime(duration);
+            document.getElementById('time-current').textContent = '0:00';
+            scrubber.value = 0;
 
             updateStatus('ready — press PLAY');
             document.getElementById('playBtn').classList.add('active');
+            document.getElementById('pauseBtn').classList.add('active');
             document.getElementById('resetBtn').classList.add('active');
+        }
+
+        // Mix audio is always the master clock (DAW-style)
+        function getCurrentTime() {
+            return document.getElementById('audio').currentTime;
         }
 
         // Animation
@@ -436,22 +647,21 @@
             requestAnimationFrame(animate);
 
             if (isPlaying && vizData && spheres.length > 0) {
-                const audio = document.getElementById('audio');
-                const t = audio.currentTime;
+                const t = getCurrentTime();
                 const frames = vizData.frames;
 
                 if (t >= duration - 0.05) {
                     isPlaying = false;
-                    updateStatus('finished');
+                    updateStatus(soloStem ? `solo: ${soloStem} — finished` : 'finished');
                     for (let i = 0; i < spheres.length; i++) spheres[i].visible = true;
                     for (const sl of Object.values(stemLines)) {
                         sl.mesh.geometry.setDrawRange(0, sl.indices.length);
                     }
-                    for (const sp of Object.values(stemPlayheads)) {
-                        sp.mesh.visible = false;
-                        sp.light.visible = false;
-                        sp.trail.forEach(m => m.visible = false);
+                    if (soloPlayhead) {
+                        soloPlayhead.mesh.visible = false;
+                        soloPlayhead.light.visible = false;
                     }
+                    soloTrail.forEach(m => m.visible = false);
                 }
 
                 // Reveal all frames whose time <= current audio time
@@ -470,7 +680,6 @@
 
                 // Update per-stem line draw ranges
                 for (const sl of Object.values(stemLines)) {
-                    // Count how many of this stem's frames have been revealed
                     let drawCount = 0;
                     for (let j = 0; j < sl.indices.length; j++) {
                         if (sl.indices[j] <= newestIdx) drawCount = j + 1;
@@ -479,11 +688,9 @@
                     sl.mesh.geometry.setDrawRange(0, drawCount);
                 }
 
-                // Per-stem playheads: find latest revealed frame for each stem
-                for (const [stem, sp] of Object.entries(stemPlayheads)) {
-                    const sl = stemLines[stem];
-                    if (!sl) continue;
-                    // Find the latest revealed index for this stem
+                // Solo playhead: track the soloed stem's latest frame
+                if (soloStem && soloPlayhead && stemLines[soloStem]) {
+                    const sl = stemLines[soloStem];
                     let latestFrameIdx = -1;
                     for (let j = sl.indices.length - 1; j >= 0; j--) {
                         if (sl.indices[j] <= newestIdx) {
@@ -491,32 +698,25 @@
                             break;
                         }
                     }
-                    if (latestFrameIdx >= 0 && latestFrameIdx !== sp.lastIdx) {
-                        sp.lastIdx = latestFrameIdx;
+                    if (latestFrameIdx >= 0 && latestFrameIdx !== soloPlayhead.lastIdx) {
+                        soloPlayhead.lastIdx = latestFrameIdx;
                         const pos = frames[latestFrameIdx].pos;
-                        sp.mesh.position.set(pos[0], pos[1], pos[2]);
-                        sp.mesh.visible = true;
-                        sp.light.position.set(pos[0], pos[1], pos[2]);
-                        sp.light.visible = true;
+                        soloPlayhead.mesh.position.set(pos[0], pos[1], pos[2]);
+                        soloPlayhead.mesh.visible = true;
+                        soloPlayhead.light.position.set(pos[0], pos[1], pos[2]);
+                        soloPlayhead.light.visible = true;
 
-                        sp.positions.unshift(new THREE.Vector3(pos[0], pos[1], pos[2]));
-                        if (sp.positions.length > TRAIL_COUNT) sp.positions.length = TRAIL_COUNT;
+                        soloTrailPositions.unshift(new THREE.Vector3(pos[0], pos[1], pos[2]));
+                        if (soloTrailPositions.length > SOLO_TRAIL_COUNT) soloTrailPositions.length = SOLO_TRAIL_COUNT;
                     }
-                    // Update trail
-                    for (let i = 0; i < TRAIL_COUNT; i++) {
-                        if (i < sp.positions.length) {
-                            sp.trail[i].position.copy(sp.positions[i]);
-                            sp.trail[i].visible = true;
+                    for (let i = 0; i < SOLO_TRAIL_COUNT; i++) {
+                        if (i < soloTrailPositions.length) {
+                            soloTrail[i].position.copy(soloTrailPositions[i]);
+                            soloTrail[i].visible = true;
                         } else {
-                            sp.trail[i].visible = false;
+                            soloTrail[i].visible = false;
                         }
                     }
-                }
-            } else {
-                for (const sp of Object.values(stemPlayheads)) {
-                    sp.mesh.visible = false;
-                    sp.light.visible = false;
-                    sp.trail.forEach(m => m.visible = false);
                 }
             }
 
@@ -534,6 +734,9 @@
                 }
             }
 
+            // Update timeline scrubber position
+            if (isPlaying) updateTimeline();
+
             controls.update();
             renderer.render(scene, camera);
         }
@@ -549,6 +752,125 @@
             if (pct !== undefined) fill.style.width = pct + '%';
         }
 
+        // --- Timeline / scrubber ---
+        function formatTime(s) {
+            const m = Math.floor(s / 60);
+            const sec = Math.floor(s % 60);
+            return m + ':' + (sec < 10 ? '0' : '') + sec;
+        }
+
+        const scrubber = document.getElementById('scrubber');
+        let isScrubbing = false;
+
+        function seekTo(time) {
+            if (!vizData) return;
+            const frames = vizData.frames;
+            const audio = document.getElementById('audio');
+            const stemAudio = document.getElementById('stemAudio');
+
+            // Seek audio — mix is always master clock, stem follows
+            audio.currentTime = time;
+            if (soloStem) {
+                stemAudio.currentTime = time;
+            }
+
+            // Update visual state: show all frames up to this time, hide the rest
+            poppingspheres = [];
+            lastRevealedIndex = 0;
+
+            for (let i = 0; i < frames.length; i++) {
+                if (frames[i].time <= time) {
+                    spheres[i].visible = true;
+                    spheres[i].scale.setScalar(spheres[i].userData.targetScale);
+                    // Apply solo greying if active
+                    if (soloStem) {
+                        const frameStem = frames[i].stem;
+                        if (frameStem === soloStem) {
+                            spheres[i].material.color.copy(STEM_COLORS[soloStem]);
+                            spheres[i].material.opacity = spheres[i].userData.originalOpacity;
+                        } else {
+                            spheres[i].material.color.copy(GREY_COLOR);
+                            spheres[i].material.opacity = 0.05;
+                        }
+                    }
+                    lastRevealedIndex = i;
+                } else {
+                    spheres[i].visible = false;
+                }
+            }
+
+            // Update per-stem line draw ranges
+            for (const sl of Object.values(stemLines)) {
+                let drawCount = 0;
+                for (let j = 0; j < sl.indices.length; j++) {
+                    if (sl.indices[j] <= lastRevealedIndex) drawCount = j + 1;
+                    else break;
+                }
+                sl.mesh.geometry.setDrawRange(0, drawCount);
+            }
+
+            // Reset solo playhead trail
+            soloTrailPositions = [];
+            if (soloPlayhead) soloPlayhead.lastIdx = -1;
+
+            // Update scrubber position
+            scrubber.value = duration > 0 ? (time / duration) * 1000 : 0;
+            document.getElementById('time-current').textContent = formatTime(time);
+        }
+
+        scrubber.addEventListener('input', () => {
+            isScrubbing = true;
+            const time = (scrubber.value / 1000) * duration;
+            seekTo(time);
+        });
+
+        scrubber.addEventListener('change', () => {
+            isScrubbing = false;
+        });
+
+        function updateTimeline() {
+            if (!vizData || isScrubbing) return;
+            const t = getCurrentTime();
+            scrubber.value = duration > 0 ? (t / duration) * 1000 : 0;
+            document.getElementById('time-current').textContent = formatTime(t);
+        }
+
+        // --- Click to solo: raycasting on 3D scene ---
+        let clickStart = new THREE.Vector2();
+        renderer.domElement.addEventListener('pointerdown', e => {
+            clickStart.set(e.clientX, e.clientY);
+        });
+        renderer.domElement.addEventListener('pointerup', e => {
+            // Only trigger if it wasn't a drag (orbit)
+            const dx = e.clientX - clickStart.x;
+            const dy = e.clientY - clickStart.y;
+            if (Math.sqrt(dx * dx + dy * dy) > 5) return;
+            if (!vizData || spheres.length === 0) return;
+
+            mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+
+            const intersects = raycaster.intersectObjects(spheres);
+            if (intersects.length > 0) {
+                const stem = intersects[0].object.userData.stem;
+                if (stem && stem !== 'silence') {
+                    enterSolo(stem);
+                }
+            } else if (soloStem) {
+                // Clicked empty space → unsolo
+                exitSolo();
+            }
+        });
+
+        // --- Legend click to solo ---
+        document.querySelectorAll('.legend-item[data-stem]').forEach(el => {
+            el.addEventListener('click', () => {
+                if (!vizData) return;
+                enterSolo(el.dataset.stem);
+            });
+        });
+
         // Upload audio → server processes → get back JSON + audio data URI
         document.getElementById('fileInput').addEventListener('change', async e => {
             const file = e.target.files[0];
@@ -561,7 +883,6 @@
             const formData = new FormData();
             formData.append('audio', file);
 
-            // Animate progress bar while waiting
             let fakePct = 10;
             const progressInterval = setInterval(() => {
                 fakePct = Math.min(fakePct + 0.5, 90);
@@ -584,10 +905,10 @@
 
                 const data = await resp.json();
 
-                // Set audio from the data URI the server sent back
                 const audio = document.getElementById('audio');
                 audio.src = data.audioDataUri;
-                delete data.audioDataUri;  // don't keep huge string in vizData
+                originalAudioSrc = data.audioDataUri;
+                delete data.audioDataUri;
 
                 vizData = data;
                 duration = vizData.duration;
@@ -608,16 +929,35 @@
         document.getElementById('playBtn').addEventListener('click', () => {
             const audio = document.getElementById('audio');
             audio.play();
+            if (soloStem) {
+                const stemAudio = document.getElementById('stemAudio');
+                stemAudio.currentTime = audio.currentTime;
+                stemAudio.play();
+            }
             isPlaying = true;
-            updateStatus('playing...');
+            updateStatus(soloStem ? `solo: ${soloStem} — playing...` : 'playing...');
+        });
+
+        document.getElementById('pauseBtn').addEventListener('click', () => {
+            const audio = document.getElementById('audio');
+            const stemAudio = document.getElementById('stemAudio');
+            audio.pause();
+            stemAudio.pause();
+            isPlaying = false;
+            updateStatus(soloStem ? `solo: ${soloStem} — paused` : 'paused');
         });
 
         document.getElementById('resetBtn').addEventListener('click', () => {
             const audio = document.getElementById('audio');
+            const stemAudio = document.getElementById('stemAudio');
             audio.currentTime = 0;
             audio.pause();
+            stemAudio.currentTime = 0;
+            stemAudio.pause();
             isPlaying = false;
             lastRevealedIndex = 0;
+
+            if (soloStem) exitSolo();
 
             spheres.forEach(s => {
                 s.visible = false;
@@ -627,14 +967,9 @@
                 sl.mesh.geometry.setDrawRange(0, 0);
             }
 
-            for (const sp of Object.values(stemPlayheads)) {
-                sp.mesh.visible = false;
-                sp.light.visible = false;
-                sp.trail.forEach(m => m.visible = false);
-                sp.positions = [];
-                sp.lastIdx = -1;
-            }
             poppingspheres = [];
+            scrubber.value = 0;
+            document.getElementById('time-current').textContent = '0:00';
 
             updateStatus('ready');
         });
