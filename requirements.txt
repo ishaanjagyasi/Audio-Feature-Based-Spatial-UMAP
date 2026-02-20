@@ -3,3 +3,4 @@ librosa
 umap-learn
 numpy
 scipy
+soundfile
