@@ -24,6 +24,7 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+import scipy.ndimage
 from scipy.signal import find_peaks
 import umap
 
@@ -82,89 +83,94 @@ def compute_umap(vectors: np.ndarray) -> np.ndarray:
     return raw
 
 
-# --- Chord detection via template matching ---
+# --- Chord detection via HCQT + Onset Detection ---
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
-# 24 chord templates: 12 major + 12 minor triads as pitch-class profiles
+# 132 chord templates: 12 roots × 11 chord types
+CHORD_TYPES = {
+    'maj':     [0, 4, 7],
+    'min':     [0, 3, 7],
+    'dim':     [0, 3, 6],
+    'aug':     [0, 4, 8],
+    'dom7':    [0, 4, 7, 10],
+    'maj7':    [0, 4, 7, 11],
+    'min7':    [0, 3, 7, 10],
+    '7':       [0, 4, 7, 10],
+    'sus4':    [0, 5, 7],
+    'sus2':    [0, 2, 7],
+    'min7b5':  [0, 3, 6, 10],
+    'dim7':    [0, 3, 6, 9],
+}
+
 CHORD_TEMPLATES = {}
 for i, note in enumerate(NOTE_NAMES):
-    # Major triad: root, major third (+4), fifth (+7)
-    major = np.zeros(12)
-    major[i] = 1.0
-    major[(i + 4) % 12] = 1.0
-    major[(i + 7) % 12] = 1.0
-    CHORD_TEMPLATES[note] = major
-    # Minor triad: root, minor third (+3), fifth (+7)
-    minor = np.zeros(12)
-    minor[i] = 1.0
-    minor[(i + 3) % 12] = 1.0
-    minor[(i + 7) % 12] = 1.0
-    CHORD_TEMPLATES[note + "m"] = minor
-
-# Psychoacoustic dissonance weights per interval (semitones 0-11), Plomp-Levelt inspired
-# 0=unison, 1=m2, 2=M2, 3=m3, 4=M3, 5=P4, 6=tritone, 7=P5, 8=m6, 9=M6, 10=m7, 11=M7
-INTERVAL_DISSONANCE = np.array([
-    0.0,   # unison
-    1.0,   # minor 2nd (most dissonant)
-    0.5,   # major 2nd
-    0.3,   # minor 3rd
-    0.2,   # major 3rd
-    0.1,   # perfect 4th
-    0.9,   # tritone
-    0.05,  # perfect 5th
-    0.3,   # minor 6th
-    0.2,   # major 6th
-    0.5,   # minor 7th
-    0.7,   # major 7th
-])
+    for chord_type, intervals in CHORD_TYPES.items():
+        t = np.zeros(12)
+        for iv in intervals:
+            t[(i + iv) % 12] = 1.0
+        CHORD_TEMPLATES[note + chord_type] = t
 
 
-def detect_chord_onsets(chroma: np.ndarray, sr: int, hop_length: int,
-                        min_dur: float = 0.4) -> list[int]:
-    """Harmonic Change Detection Function: cosine distance between successive
-    smoothed chroma frames. Peaks = chord change points."""
+def compute_hcqt_chroma(y: np.ndarray, sr: int, hop_length: int) -> np.ndarray:
+    """Compute chroma from Harmonic CQT — CQT at multiple harmonic partials."""
+    harmonics = (1, 2, 3, 4, 5)
+    weights = np.array([1.0, 0.5, 0.33, 0.25, 0.2])
+    chroma_sum = None
+
+    for h, w in zip(harmonics, weights):
+        C = np.abs(librosa.cqt(
+            y=y, sr=sr, hop_length=hop_length,
+            fmin=librosa.note_to_hz("C1") * h,
+            n_bins=12 * 6,
+            bins_per_octave=12,
+        ))
+        chroma_h = np.zeros((12, C.shape[1]))
+        for b in range(C.shape[0]):
+            chroma_h[b % 12] += C[b]
+        if chroma_sum is None:
+            chroma_sum = w * chroma_h
+        else:
+            n = min(chroma_sum.shape[1], chroma_h.shape[1])
+            chroma_sum = chroma_sum[:, :n] + w * chroma_h[:, :n]
+
+    return chroma_sum
+
+
+def detect_chord_onsets(chroma: np.ndarray, sr: int, hop_length: int, min_dur: float = 0.4) -> list[int]:
+    """Detect chord onsets via Harmonic Change Detection Function."""
     n_frames = chroma.shape[1]
 
-    # L2-normalize raw chroma first so we work with pitch-class distributions
     norms_raw = np.linalg.norm(chroma, axis=0, keepdims=True)
     norms_raw[norms_raw < 1e-6] = 1.0
     chroma_norm = chroma / norms_raw
 
-    # Smooth chroma with a ~0.15s window before computing flux
-    sw = max(3, int(0.15 * sr / hop_length)) | 1  # ensure odd
+    sw = max(3, int(0.15 * sr / hop_length)) | 1
     kernel = np.ones(sw) / sw
     chroma_s = np.apply_along_axis(
         lambda row: np.convolve(row, kernel, mode="same"), axis=1, arr=chroma_norm
     )
-    # Re-normalize after smoothing
     norms = np.linalg.norm(chroma_s, axis=0, keepdims=True)
     norms[norms < 1e-6] = 1.0
     chroma_s /= norms
 
-    # Cosine distance between successive frames
     hcdf = np.zeros(n_frames)
     for i in range(1, n_frames):
         dot = np.dot(chroma_s[:, i], chroma_s[:, i - 1])
         hcdf[i] = 1.0 - np.clip(dot, -1.0, 1.0)
 
-    # Smooth the HCDF itself to avoid spurious micro-peaks
     hcdf_smooth = np.convolve(hcdf, np.ones(7) / 7, mode="same")
 
-    # Peak-pick with minimum distance = min_dur in frames
     min_dist = max(1, int(min_dur * sr / hop_length))
-    # Adaptive threshold: mean + 1 std of the HCDF
     threshold = float(np.mean(hcdf_smooth) + np.std(hcdf_smooth))
     peaks, _ = find_peaks(hcdf_smooth, distance=min_dist, height=threshold)
 
-    # Always include frame 0 as first onset
     onsets = [0] + sorted(peaks.tolist())
     return onsets
 
 
 def detect_chords(chroma: np.ndarray, sr: int, hop_length: int) -> list[dict]:
-    """Onset-based chord detection: find chord boundaries via HCDF, then
-    classify each segment by aggregating chroma and template matching."""
+    """Onset-based chord detection: segment at onsets, classify each segment."""
     n_frames = chroma.shape[1]
     template_names = list(CHORD_TEMPLATES.keys())
     template_matrix = np.array([CHORD_TEMPLATES[n] for n in template_names])
@@ -173,7 +179,6 @@ def detect_chords(chroma: np.ndarray, sr: int, hop_length: int) -> list[dict]:
     template_normed = template_matrix / t_norms
 
     onsets = detect_chord_onsets(chroma, sr, hop_length)
-    # Add end-of-track as a sentinel
     boundaries = onsets + [n_frames]
 
     segments = []
@@ -183,7 +188,6 @@ def detect_chords(chroma: np.ndarray, sr: int, hop_length: int) -> list[dict]:
         if end_f <= start_f:
             continue
 
-        # Aggregate chroma across the segment
         seg_chroma = chroma[:, start_f:end_f].mean(axis=1)
         norm = np.linalg.norm(seg_chroma)
         if norm < 1e-6:
@@ -208,75 +212,107 @@ def detect_chords(chroma: np.ndarray, sr: int, hop_length: int) -> list[dict]:
     return segments
 
 
-def compute_dissonance_per_chord(chroma: np.ndarray, chords: list[dict],
-                                 sr: int, hop_length: int) -> list[dict]:
-    """Compute one dissonance value per chord segment by aggregating chroma
-    across the segment and applying Plomp-Levelt interval weights.
-    This produces stable values that change only when the chord changes."""
-    result = []
+def merge_short_segments(segments: list[dict], min_duration: float = 0.3) -> list[dict]:
+    """Merge segments shorter than min_duration with their most similar neighbor."""
+    if not segments:
+        return segments
 
-    for seg in chords:
-        start_f = int(round(seg["start"] * sr / hop_length))
-        end_f = int(round(seg["end"] * sr / hop_length))
-        end_f = min(end_f, chroma.shape[1])
+    merged = list(segments)
+    changed = True
 
-        if end_f <= start_f:
-            result.append({
-                "start": seg["start"],
-                "end": seg["end"],
-                "chord": seg["chord"],
-                "value": 0.0,
-            })
-            continue
+    while changed:
+        changed = False
+        for i in range(len(merged)):
+            duration = merged[i]["end"] - merged[i]["start"]
+            if duration < min_duration:
+                changed = True
+                # Find best neighbor to merge with
+                best_neighbor = -1
+                if i > 0:
+                    best_neighbor = i - 1
+                elif i < len(merged) - 1:
+                    best_neighbor = i + 1
 
-        # Average the chroma across the whole segment → one pitch-class profile
-        seg_chroma = chroma[:, start_f:end_f].mean(axis=1)
+                if best_neighbor >= 0:
+                    if best_neighbor < i:
+                        # Merge into left neighbor
+                        merged[best_neighbor]["end"] = merged[i]["end"]
+                    else:
+                        # Merge into right neighbor
+                        merged[best_neighbor]["start"] = merged[i]["start"]
 
-        # Compute dissonance from the aggregated profile
-        score = 0.0
-        for a in range(12):
-            for b in range(a + 1, 12):
-                interval = (b - a) % 12
-                score += seg_chroma[a] * seg_chroma[b] * INTERVAL_DISSONANCE[interval]
+                    merged.pop(i)
+                break
 
-        result.append({
-            "start": seg["start"],
-            "end": seg["end"],
-            "chord": seg["chord"],
-            "value": score,
-        })
+    return merged
 
-    # Normalize using 95th percentile
-    if result:
-        vals = np.array([r["value"] for r in result])
-        p95 = np.percentile(vals, 95) if len(vals) > 0 else 1.0
-        if p95 > 0:
-            vals /= p95
-        vals = np.clip(vals, 0.0, 1.0)
-        for i, r in enumerate(result):
-            r["value"] = round(float(vals[i]), 4)
+
+def reject_strays(segments: list[dict], confidence_threshold: float = 0.85) -> list[dict]:
+    """
+    Remove isolated chords that differ from neighbors if confidence is low.
+    Replace with neighbor chord if segment[i-1] == segment[i+1] but segment[i] differs.
+    """
+    if len(segments) < 3:
+        return segments
+
+    result = list(segments)
+    i = 1
+    while i < len(result) - 1:
+        prev_chord = result[i - 1]["chord"]
+        curr_chord = result[i]["chord"]
+        next_chord = result[i + 1]["chord"]
+        curr_confidence = result[i].get("confidence", 1.0)
+
+        # Check stray pattern: prev == next, curr != prev, and low confidence
+        if (prev_chord == next_chord and
+            curr_chord != prev_chord and
+            curr_confidence < confidence_threshold):
+
+            # Merge all three into one segment with prev_chord
+            result[i - 1]["end"] = result[i + 1]["end"]
+            result[i - 1]["chord"] = prev_chord
+            result.pop(i)
+            result.pop(i)  # Remove both curr and next
+        else:
+            i += 1
 
     return result
 
 
-def analyze_harmony(stem_paths: dict, sr: int) -> tuple[list[dict], list[dict]]:
-    """Run chord detection + dissonance on combined other+bass stems."""
+def analyze_harmony(stem_paths: dict, sr: int = 44100) -> list[dict]:
+    """Run harmonic analysis using HCQT + onset detection."""
     print("  [*] Harmonic analysis (other + bass)...")
+
     y_other, _ = librosa.load(stem_paths["other"], sr=sr, mono=True)
     y_bass, _ = librosa.load(stem_paths["bass"], sr=sr, mono=True)
 
-    # Mix to same length
-    min_len = min(len(y_other), len(y_bass))
-    y_mix = y_other[:min_len] + y_bass[:min_len]
+    min_audio_len = min(len(y_other), len(y_bass))
+    y_other = y_other[:min_audio_len]
+    y_bass = y_bass[:min_audio_len]
 
-    # chroma_cqt: CQT-based chromagram, good for harmonic content
-    chroma = librosa.feature.chroma_cqt(y=y_mix, sr=sr, hop_length=HOP_SIZE)
+    print("    Computing HCQT chroma...")
+    chroma_other = compute_hcqt_chroma(y_other, sr, HOP_SIZE)
+    chroma_bass = compute_hcqt_chroma(y_bass, sr, HOP_SIZE)
 
-    chords = detect_chords(chroma, sr, HOP_SIZE)
-    dissonance = compute_dissonance_per_chord(chroma, chords, sr, HOP_SIZE)
+    min_chroma_len = min(chroma_other.shape[1], chroma_bass.shape[1])
+    chroma_other = chroma_other[:, :min_chroma_len]
+    chroma_bass = chroma_bass[:, :min_chroma_len]
 
-    print(f"    {len(chords)} chord segments, {len(dissonance)} dissonance entries")
-    return chords, dissonance
+    chroma = 0.7 * chroma_other + 0.3 * chroma_bass
+
+    print("    Detecting chord onsets...")
+    segments = detect_chords(chroma, sr, HOP_SIZE)
+    print(f"    Initial: {len(segments)} segments")
+
+    print("    Merging short segments...")
+    segments = merge_short_segments(segments, min_duration=0.3)
+    print(f"    After duration merge: {len(segments)} segments")
+
+    print("    Rejecting stray chords...")
+    segments = reject_strays(segments, confidence_threshold=0.85)
+    print(f"    After stray rejection: {len(segments)} segments")
+
+    return segments
 
 
 def process_audio(audio_path: Path, sr: int = 44100) -> dict:
@@ -319,7 +355,7 @@ def process_audio(audio_path: Path, sr: int = 44100) -> dict:
     all_rms = np.array(all_rms)
 
     # Run harmonic analysis on other + bass stems
-    chords, dissonance = analyze_harmony(stem_paths, sr)
+    chords = analyze_harmony(stem_paths)
 
     print(f"  [3/4] {len(all_vectors)} active frames across all stems")
 
@@ -359,7 +395,6 @@ def process_audio(audio_path: Path, sr: int = 44100) -> dict:
         "stems": STEMS,
         "frames": frames,
         "chords": chords,
-        "dissonance": dissonance,
     }
 
 
@@ -376,6 +411,11 @@ class VizHandler(http.server.BaseHTTPRequestHandler):
                 self._serve_file(self.stem_paths[stem_name], "audio/wav")
             else:
                 self.send_error(404, f"Stem '{stem_name}' not found")
+        elif self.path.startswith("/mix-stems/"):
+            # e.g. "/mix-stems/drums,vocals,bass"
+            stems_str = self.path[11:]
+            stem_names = [s.strip() for s in stems_str.split(",")]
+            self._serve_mixed_stems(stem_names, "audio/wav")
         else:
             self.send_error(404)
 
@@ -508,6 +548,47 @@ class VizHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             self.wfile.write(content)
+
+    def _serve_mixed_stems(self, stem_names: list, content_type: str):
+        """Load and mix multiple stems, serve as audio."""
+        try:
+            # Load all requested stems
+            audio_data = None
+            sr = 44100
+            for stem_name in stem_names:
+                if stem_name not in self.stem_paths:
+                    self.send_error(404, f"Stem '{stem_name}' not found")
+                    return
+
+                y, _ = librosa.load(str(self.stem_paths[stem_name]), sr=sr, mono=True)
+                if audio_data is None:
+                    audio_data = y
+                else:
+                    # Pad to same length
+                    min_len = min(len(audio_data), len(y))
+                    audio_data = audio_data[:min_len] + y[:min_len]
+
+            if audio_data is None:
+                self.send_error(400, "No audio data")
+                return
+
+            # Convert to WAV bytes
+            import soundfile as sf
+            import io
+            wav_buffer = io.BytesIO()
+            sf.write(wav_buffer, audio_data, sr, format='WAV')
+            wav_bytes = wav_buffer.getvalue()
+
+            # Send as streaming audio
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", len(wav_bytes))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(wav_bytes)
+        except Exception as e:
+            print(f"Error mixing stems: {e}")
+            self.send_error(500, str(e))
 
     def _send_json(self, data, status=200):
         body = json.dumps(data).encode()
