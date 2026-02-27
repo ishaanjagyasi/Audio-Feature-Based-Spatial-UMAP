@@ -24,9 +24,10 @@ from pathlib import Path
 
 import librosa
 import numpy as np
-import scipy.ndimage
-from scipy.signal import find_peaks
+
+
 import umap
+import essentia.standard as es_std
 
 
 FRAME_SIZE = 2048
@@ -83,137 +84,210 @@ def compute_umap(vectors: np.ndarray) -> np.ndarray:
     return raw
 
 
-# --- Chord detection via HCQT + Onset Detection ---
+# --- Chord detection via Essentia HPCP + ChordsDetection ---
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
-# 132 chord templates: 12 roots × 11 chord types
-CHORD_TYPES = {
-    'maj':     [0, 4, 7],
-    'min':     [0, 3, 7],
-    'dim':     [0, 3, 6],
-    'aug':     [0, 4, 8],
-    'dom7':    [0, 4, 7, 10],
-    'maj7':    [0, 4, 7, 11],
-    'min7':    [0, 3, 7, 10],
-    '7':       [0, 4, 7, 10],
-    'sus4':    [0, 5, 7],
-    'sus2':    [0, 2, 7],
-    'min7b5':  [0, 3, 6, 10],
-    'dim7':    [0, 3, 6, 9],
+# Dissonance scores per chord type (0 = very consonant, 1 = very dissonant)
+CHORD_DISSONANCE = {
+    'maj': 0.1, 'min': 0.15, 'sus4': 0.2, 'sus2': 0.2,
+    'maj7': 0.35, 'dom7': 0.4, '7': 0.4, 'min7': 0.45,
+    'aug': 0.6, 'dim': 0.65, 'min7b5': 0.75, 'dim7': 0.85,
 }
 
-CHORD_TEMPLATES = {}
-for i, note in enumerate(NOTE_NAMES):
-    for chord_type, intervals in CHORD_TYPES.items():
-        t = np.zeros(12)
-        for iv in intervals:
-            t[(i + iv) % 12] = 1.0
-        CHORD_TEMPLATES[note + chord_type] = t
+
+# Circle of fifths position for each pitch class (C=0, G=1, D=2, ...)
+COF_POSITION = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5]  # chromatic index → CoF position
 
 
-def compute_hcqt_chroma(y: np.ndarray, sr: int, hop_length: int) -> np.ndarray:
-    """Compute chroma from Harmonic CQT — CQT at multiple harmonic partials."""
-    harmonics = (1, 2, 3, 4, 5)
-    weights = np.array([1.0, 0.5, 0.33, 0.25, 0.2])
-    chroma_sum = None
+def compute_tonal_distance(chord_root_idx: int, key_root: int) -> float:
+    """Compute tonal distance between chord root and key root on the CoF.
 
-    for h, w in zip(harmonics, weights):
-        C = np.abs(librosa.cqt(
-            y=y, sr=sr, hop_length=hop_length,
-            fmin=librosa.note_to_hz("C1") * h,
-            n_bins=12 * 6,
-            bins_per_octave=12,
-        ))
-        chroma_h = np.zeros((12, C.shape[1]))
-        for b in range(C.shape[0]):
-            chroma_h[b % 12] += C[b]
-        if chroma_sum is None:
-            chroma_sum = w * chroma_h
-        else:
-            n = min(chroma_sum.shape[1], chroma_h.shape[1])
-            chroma_sum = chroma_sum[:, :n] + w * chroma_h[:, :n]
-
-    return chroma_sum
+    Returns a value in [0, 1] where 0 = same position, 1 = tritone (max distance).
+    """
+    cof_chord = COF_POSITION[chord_root_idx]
+    cof_key = COF_POSITION[key_root]
+    steps = abs(cof_chord - cof_key)
+    steps = min(steps, 12 - steps)  # shortest path around circle
+    return steps / 6.0  # max distance is 6 (tritone)
 
 
-def detect_chord_onsets(chroma: np.ndarray, sr: int, hop_length: int, min_dur: float = 0.4) -> list[int]:
-    """Detect chord onsets via Harmonic Change Detection Function."""
-    n_frames = chroma.shape[1]
+def compute_tension(chord_name: str, dissonance: float, key_root: int) -> float:
+    """Compute tension score combining intrinsic dissonance and tonal distance.
 
-    norms_raw = np.linalg.norm(chroma, axis=0, keepdims=True)
-    norms_raw[norms_raw < 1e-6] = 1.0
-    chroma_norm = chroma / norms_raw
+    Returns a value in [0, 1].
+    """
+    if chord_name == "N":
+        return 0.3  # neutral
 
-    sw = max(3, int(0.15 * sr / hop_length)) | 1
-    kernel = np.ones(sw) / sw
-    chroma_s = np.apply_along_axis(
-        lambda row: np.convolve(row, kernel, mode="same"), axis=1, arr=chroma_norm
+    parsed = parse_chord_root(chord_name)
+    if parsed is None:
+        return 0.5
+
+    root_idx = parsed
+    tonal_dist = compute_tonal_distance(root_idx, key_root)
+    return 0.5 * dissonance + 0.5 * tonal_dist
+
+
+def parse_chord_root(chord_name: str) -> int | None:
+    """Extract the root pitch class index from a chord name like 'C#min7'."""
+    if not chord_name or chord_name == "N":
+        return None
+    if len(chord_name) > 1 and chord_name[1] == '#':
+        root = chord_name[:2]
+    else:
+        root = chord_name[:1]
+    try:
+        return NOTE_NAMES.index(root)
+    except ValueError:
+        return None
+
+
+def get_chord_dissonance(chord_name: str) -> float:
+    """Parse chord name (e.g. 'C#min7') and return its dissonance score."""
+    if chord_name == "N":
+        return 0.5  # neutral for no-chord
+    # Try longest suffix first to match 'min7b5' before 'min7' before 'min'
+    for suffix in sorted(CHORD_DISSONANCE.keys(), key=len, reverse=True):
+        if chord_name.endswith(suffix):
+            return CHORD_DISSONANCE[suffix]
+    return 0.5  # fallback
+
+
+def compute_hpcp(y: np.ndarray, sr: int, hop_length: int, size: int = 12) -> np.ndarray:
+    """Compute HPCP chromagram using Essentia (replaces buggy HCQT chroma).
+
+    Returns:
+        (n_frames, size) array with C-based indexing (index 0 = C).
+    """
+    audio = y.astype(np.float32)
+    windowing = es_std.Windowing(type='blackmanharris62')
+    spectrum = es_std.Spectrum()
+    spectral_peaks = es_std.SpectralPeaks(
+        orderBy='magnitude', magnitudeThreshold=0.00001,
+        minFrequency=20, maxFrequency=3500, maxPeaks=60
     )
-    norms = np.linalg.norm(chroma_s, axis=0, keepdims=True)
-    norms[norms < 1e-6] = 1.0
-    chroma_s /= norms
+    hpcp_algo = es_std.HPCP(
+        size=size, harmonics=4,
+        minFrequency=20, maxFrequency=3500,
+        normalized='unitMax', referenceFrequency=440.0
+    )
 
-    hcdf = np.zeros(n_frames)
-    for i in range(1, n_frames):
-        dot = np.dot(chroma_s[:, i], chroma_s[:, i - 1])
-        hcdf[i] = 1.0 - np.clip(dot, -1.0, 1.0)
+    frames = []
+    for frame in es_std.FrameGenerator(audio, frameSize=4096, hopSize=hop_length,
+                                        startFromZero=True):
+        spec = spectrum(windowing(frame))
+        freqs, mags = spectral_peaks(spec)
+        frames.append(hpcp_algo(freqs, mags))
 
-    hcdf_smooth = np.convolve(hcdf, np.ones(7) / 7, mode="same")
+    hpcp = np.array(frames)  # (n_frames, size)
 
-    min_dist = max(1, int(min_dur * sr / hop_length))
-    threshold = float(np.mean(hcdf_smooth) + np.std(hcdf_smooth))
-    peaks, _ = find_peaks(hcdf_smooth, distance=min_dist, height=threshold)
-
-    onsets = [0] + sorted(peaks.tolist())
-    return onsets
+    # Essentia HPCP index 0 = A; rotate to C-based indexing (index 0 = C)
+    # C is at index 3 in A-based HPCP, so shift LEFT by 3 (negative)
+    c_shift = -((size // 12) * 3)  # -3 for size=12, -9 for size=36
+    return np.roll(hpcp, shift=c_shift, axis=1)
 
 
-def detect_chords(chroma: np.ndarray, sr: int, hop_length: int) -> list[dict]:
-    """Onset-based chord detection: segment at onsets, classify each segment."""
-    n_frames = chroma.shape[1]
-    template_names = list(CHORD_TEMPLATES.keys())
-    template_matrix = np.array([CHORD_TEMPLATES[n] for n in template_names])
-    t_norms = np.linalg.norm(template_matrix, axis=1, keepdims=True)
-    t_norms[t_norms < 1e-6] = 1.0
-    template_normed = template_matrix / t_norms
+def estimate_key_essentia(y: np.ndarray, sr: int, hop_length: int) -> dict:
+    """Estimate the global key using Essentia's Key algorithm with bgate profile.
 
-    onsets = detect_chord_onsets(chroma, sr, hop_length)
-    boundaries = onsets + [n_frames]
+    Returns:
+        dict with key_root (0-11), key_mode, key_name
+    """
+    hpcp_36 = compute_hpcp(y, sr, hop_length, size=36)
+    mean_hpcp = np.mean(hpcp_36, axis=0).astype(np.float32)
 
-    segments = []
-    for k in range(len(boundaries) - 1):
-        start_f = boundaries[k]
-        end_f = boundaries[k + 1]
-        if end_f <= start_f:
-            continue
+    if np.linalg.norm(mean_hpcp) < 1e-6:
+        return {"key_root": 0, "key_mode": "major", "key_name": "C major"}
 
-        seg_chroma = chroma[:, start_f:end_f].mean(axis=1)
-        norm = np.linalg.norm(seg_chroma)
-        if norm < 1e-6:
-            chord_name = "N"
-            confidence = 0.0
+    key_algo = es_std.Key(profileType='bgate', pcpSize=36,
+                          usePolyphony=True, useThreeChords=True)
+    key_name, scale, strength, _ = key_algo(mean_hpcp)
+
+    # Map Essentia key name (may use flats) to C-based root index
+    KEY_MAP = {
+        'C': 0, 'C#': 1, 'D': 2, 'Eb': 3, 'E': 4, 'F': 5,
+        'F#': 6, 'G': 7, 'Ab': 8, 'A': 9, 'Bb': 10, 'B': 11
+    }
+    key_root = KEY_MAP.get(key_name, 0)
+
+    return {
+        "key_root": key_root,
+        "key_mode": scale,
+        "key_name": f"{NOTE_NAMES[key_root]} {scale}",
+    }
+
+
+def detect_chords_essentia(hpcp: np.ndarray, sr: int, hop_length: int) -> list[dict]:
+    """Detect chords using Essentia's ChordsDetection algorithm.
+
+    Args:
+        hpcp: (n_frames, 12) HPCP matrix (C-based indexing, from compute_hpcp)
+        sr: sample rate
+        hop_length: hop size used to compute HPCP
+
+    Returns:
+        list of chord segment dicts
+    """
+    # Essentia ChordsDetection expects HPCP with A-based indexing (undo our C→A rotation)
+    hpcp_a_based = np.roll(hpcp, shift=3, axis=1).astype(np.float32)
+
+    chords_algo = es_std.ChordsDetection(hopSize=hop_length, sampleRate=float(sr),
+                                          windowSize=2.0)
+    chord_labels, chord_strengths = chords_algo(hpcp_a_based)
+
+    # Essentia uses flats (Bb, Eb, Ab); convert to sharps for frontend compatibility
+    FLAT_TO_SHARP = {'Bb': 'A#', 'Eb': 'D#', 'Ab': 'G#'}
+    # Essentia outputs 'C' for major, 'Cm' for minor; convert to 'Cmaj'/'Cmin'
+    def convert_chord_name(name):
+        if name == 'N' or name == '':
+            return 'N'
+        # Check if minor (ends with 'm')
+        if name.endswith('m'):
+            root = name[:-1]
+            root = FLAT_TO_SHARP.get(root, root)
+            return root + 'min'
         else:
-            seg_normed = seg_chroma / norm
-            sims = template_normed @ seg_normed
-            best = int(np.argmax(sims))
-            chord_name = template_names[best]
-            confidence = round(float(sims[best]), 3)
+            root = name
+            root = FLAT_TO_SHARP.get(root, root)
+            return root + 'maj'
 
-        start_time = round(float(start_f * hop_length / sr), 3)
-        end_time = round(float(end_f * hop_length / sr), 3)
+    # Convert frame-level labels to segments (merge consecutive same-chord frames)
+    segments = []
+    current_chord = None
+    start_frame = 0
+
+    for i, (label, strength) in enumerate(zip(chord_labels, chord_strengths)):
+        chord_name = convert_chord_name(label)
+        if chord_name != current_chord:
+            if current_chord is not None and current_chord != 'N':
+                segments.append({
+                    "chord": current_chord,
+                    "start": round(start_frame * hop_length / sr, 3),
+                    "end": round(i * hop_length / sr, 3),
+                    "confidence": round(float(np.mean(
+                        chord_strengths[start_frame:i])), 3),
+                    "dissonance": get_chord_dissonance(current_chord),
+                })
+            current_chord = chord_name
+            start_frame = i
+
+    # Last segment
+    if current_chord is not None and current_chord != 'N':
         segments.append({
-            "chord": chord_name,
-            "start": start_time,
-            "end": end_time,
-            "confidence": confidence,
+            "chord": current_chord,
+            "start": round(start_frame * hop_length / sr, 3),
+            "end": round(len(chord_labels) * hop_length / sr, 3),
+            "confidence": round(float(np.mean(
+                chord_strengths[start_frame:])), 3),
+            "dissonance": get_chord_dissonance(current_chord),
         })
 
     return segments
 
 
-def merge_short_segments(segments: list[dict], min_duration: float = 0.3) -> list[dict]:
-    """Merge segments shorter than min_duration with their most similar neighbor."""
+def merge_short_segments(segments: list[dict], min_duration: float = 0.5) -> list[dict]:
+    """Merge segments shorter than min_duration into their longer neighbor."""
     if not segments:
         return segments
 
@@ -226,93 +300,120 @@ def merge_short_segments(segments: list[dict], min_duration: float = 0.3) -> lis
             duration = merged[i]["end"] - merged[i]["start"]
             if duration < min_duration:
                 changed = True
-                # Find best neighbor to merge with
-                best_neighbor = -1
-                if i > 0:
-                    best_neighbor = i - 1
-                elif i < len(merged) - 1:
-                    best_neighbor = i + 1
+                # Pick the longer neighbor to absorb this segment
+                left_dur = (merged[i - 1]["end"] - merged[i - 1]["start"]) if i > 0 else -1
+                right_dur = (merged[i + 1]["end"] - merged[i + 1]["start"]) if i < len(merged) - 1 else -1
 
-                if best_neighbor >= 0:
-                    if best_neighbor < i:
-                        # Merge into left neighbor
-                        merged[best_neighbor]["end"] = merged[i]["end"]
-                    else:
-                        # Merge into right neighbor
-                        merged[best_neighbor]["start"] = merged[i]["start"]
-
+                if left_dur >= right_dur and left_dur >= 0:
+                    merged[i - 1]["end"] = merged[i]["end"]
+                    merged.pop(i)
+                elif right_dur >= 0:
+                    merged[i + 1]["start"] = merged[i]["start"]
                     merged.pop(i)
                 break
 
     return merged
 
 
-def reject_strays(segments: list[dict], confidence_threshold: float = 0.85) -> list[dict]:
-    """
-    Remove isolated chords that differ from neighbors if confidence is low.
-    Replace with neighbor chord if segment[i-1] == segment[i+1] but segment[i] differs.
-    """
+def reject_strays(segments: list[dict], confidence_threshold: float = 0.7) -> list[dict]:
+    """Remove isolated short chords that differ from both neighbors."""
     if len(segments) < 3:
         return segments
 
     result = list(segments)
-    i = 1
-    while i < len(result) - 1:
-        prev_chord = result[i - 1]["chord"]
-        curr_chord = result[i]["chord"]
-        next_chord = result[i + 1]["chord"]
-        curr_confidence = result[i].get("confidence", 1.0)
+    changed = True
+    while changed:
+        changed = False
+        i = 1
+        while i < len(result) - 1:
+            prev_chord = result[i - 1]["chord"]
+            curr_chord = result[i]["chord"]
+            next_chord = result[i + 1]["chord"]
+            curr_conf = result[i].get("confidence", 1.0)
+            curr_dur = result[i]["end"] - result[i]["start"]
 
-        # Check stray pattern: prev == next, curr != prev, and low confidence
-        if (prev_chord == next_chord and
-            curr_chord != prev_chord and
-            curr_confidence < confidence_threshold):
+            # Pattern 1: A-B-A where B differs and is short or low confidence
+            if (prev_chord == next_chord and curr_chord != prev_chord and
+                    (curr_conf < confidence_threshold or curr_dur < 1.0)):
+                result[i - 1]["end"] = result[i + 1]["end"]
+                result.pop(i)
+                result.pop(i)
+                changed = True
+                continue
 
-            # Merge all three into one segment with prev_chord
-            result[i - 1]["end"] = result[i + 1]["end"]
-            result[i - 1]["chord"] = prev_chord
-            result.pop(i)
-            result.pop(i)  # Remove both curr and next
-        else:
+            # Pattern 2: B differs from both neighbors and is short
+            if (curr_chord != prev_chord and curr_chord != next_chord and
+                    curr_dur < 0.8):
+                # Absorb into the longer neighbor
+                prev_dur = result[i - 1]["end"] - result[i - 1]["start"]
+                next_dur = result[i + 1]["end"] - result[i + 1]["start"]
+                if prev_dur >= next_dur:
+                    result[i - 1]["end"] = result[i]["end"]
+                else:
+                    result[i + 1]["start"] = result[i]["start"]
+                result.pop(i)
+                changed = True
+                continue
+
             i += 1
+
 
     return result
 
 
-def analyze_harmony(stem_paths: dict, sr: int = 44100) -> list[dict]:
-    """Run harmonic analysis using HCQT + onset detection."""
-    print("  [*] Harmonic analysis (other + bass)...")
+def analyze_harmony(stem_paths: dict, sr: int = 44100) -> tuple[list[dict], dict]:
+    """Run harmonic analysis using Essentia HPCP + ChordsDetection + Key.
+
+    Uses other + bass + vocals stems for richer harmonic content.
+
+    Returns:
+        (segments, key_info) where key_info = {"key_root": int, "key_mode": str, "key_name": str}
+    """
+    print("  [*] Harmonic analysis (other + bass + vocals stems)...")
 
     y_other, _ = librosa.load(stem_paths["other"], sr=sr, mono=True)
     y_bass, _ = librosa.load(stem_paths["bass"], sr=sr, mono=True)
+    y_vocals, _ = librosa.load(stem_paths["vocals"], sr=sr, mono=True)
 
-    min_audio_len = min(len(y_other), len(y_bass))
-    y_other = y_other[:min_audio_len]
-    y_bass = y_bass[:min_audio_len]
+    # Mix other + bass + vocals (pad to same length)
+    max_len = max(len(y_other), len(y_bass), len(y_vocals))
+    if len(y_other) < max_len:
+        y_other = np.pad(y_other, (0, max_len - len(y_other)))
+    if len(y_bass) < max_len:
+        y_bass = np.pad(y_bass, (0, max_len - len(y_bass)))
+    if len(y_vocals) < max_len:
+        y_vocals = np.pad(y_vocals, (0, max_len - len(y_vocals)))
+    y_harmony = y_other + y_bass + 0.5 * y_vocals  # vocals at lower weight
 
-    print("    Computing HCQT chroma...")
-    chroma_other = compute_hcqt_chroma(y_other, sr, HOP_SIZE)
-    chroma_bass = compute_hcqt_chroma(y_bass, sr, HOP_SIZE)
+    print("    Computing HPCP chroma (Essentia)...")
+    hpcp_12 = compute_hpcp(y_harmony, sr, HOP_SIZE, size=12)
 
-    min_chroma_len = min(chroma_other.shape[1], chroma_bass.shape[1])
-    chroma_other = chroma_other[:, :min_chroma_len]
-    chroma_bass = chroma_bass[:, :min_chroma_len]
+    print("    Estimating key (Essentia)...")
+    key_info = estimate_key_essentia(y_harmony, sr, HOP_SIZE)
+    print(f"    Estimated key: {key_info['key_name']}")
 
-    chroma = 0.7 * chroma_other + 0.3 * chroma_bass
-
-    print("    Detecting chord onsets...")
-    segments = detect_chords(chroma, sr, HOP_SIZE)
+    print("    Detecting chords (Essentia ChordsDetection)...")
+    segments = detect_chords_essentia(hpcp_12, sr, HOP_SIZE)
     print(f"    Initial: {len(segments)} segments")
 
     print("    Merging short segments...")
-    segments = merge_short_segments(segments, min_duration=0.3)
+    segments = merge_short_segments(segments, min_duration=0.5)
     print(f"    After duration merge: {len(segments)} segments")
 
     print("    Rejecting stray chords...")
-    segments = reject_strays(segments, confidence_threshold=0.85)
+    segments = reject_strays(segments, confidence_threshold=0.7)
     print(f"    After stray rejection: {len(segments)} segments")
 
-    return segments
+
+    # Add tension score to each segment
+    print("    Computing tension scores...")
+    for seg in segments:
+        seg["tension"] = round(
+            compute_tension(seg["chord"], seg["dissonance"], key_info["key_root"]),
+            3,
+        )
+
+    return segments, key_info
 
 
 def process_audio(audio_path: Path, sr: int = 44100) -> dict:
@@ -355,7 +456,7 @@ def process_audio(audio_path: Path, sr: int = 44100) -> dict:
     all_rms = np.array(all_rms)
 
     # Run harmonic analysis on other + bass stems
-    chords = analyze_harmony(stem_paths)
+    chords, key_info = analyze_harmony(stem_paths)
 
     print(f"  [3/4] {len(all_vectors)} active frames across all stems")
 
@@ -395,6 +496,7 @@ def process_audio(audio_path: Path, sr: int = 44100) -> dict:
         "stems": STEMS,
         "frames": frames,
         "chords": chords,
+        "key": key_info,
     }
 
 

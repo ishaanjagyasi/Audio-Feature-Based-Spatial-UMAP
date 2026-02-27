@@ -163,18 +163,80 @@
             border-radius: 2px;
         }
 
+        #chord-info-row {
+            display: flex;
+            align-items: baseline;
+            gap: 14px;
+            padding-bottom: 4px;
+        }
         #chord-display {
-            font-size: 18px;
+            font-size: 16px;
             font-weight: bold;
             color: #0ff;
-            padding: 0 0 6px 0;
+            padding: 0;
             letter-spacing: 2px;
-            min-height: 24px;
+            min-height: 20px;
+        }
+        #key-display {
+            font-size: 11px;
+            color: #888;
+            letter-spacing: 1px;
+        }
+        #tonnetz-panel {
+            position: fixed;
+            bottom: 120px;
+            right: 20px;
+            z-index: 20;
+            background: rgba(0, 0, 0, 0.85);
+            border: 1px solid #333;
+            border-radius: 4px;
+            padding: 8px;
+            display: none;
+            text-align: center;
+        }
+        #tonnetz-canvas {
+            width: 200px;
+            height: 160px;
+            display: block;
+        }
+        #tension-contour {
+            width: 100%;
+            height: 34px;
+            display: block;
+            cursor: pointer;
+            margin-bottom: 4px;
+            border-radius: 2px;
+        }
+
+        #cof-panel {
+            position: fixed;
+            bottom: 305px;
+            right: 20px;
+            z-index: 20;
+            background: rgba(0, 0, 0, 0.85);
+            border: 1px solid #333;
+            border-radius: 4px;
+            padding: 10px;
+            display: none;
+            text-align: center;
+        }
+        #cof-glyph {
+            width: 120px;
+            height: 120px;
+            display: block;
+            margin: 0 auto;
+        }
+        #cof-chord-label {
+            font-size: 14px;
+            font-weight: bold;
+            color: #0ff;
+            letter-spacing: 2px;
+            margin-top: 6px;
         }
 
         #legend {
             position: fixed;
-            bottom: 60px;
+            bottom: 120px;
             left: 20px;
             z-index: 10;
             background: rgba(0, 0, 0, 0.85);
@@ -251,12 +313,25 @@
     </div>
 
     <div id="timeline">
-        <div id="chord-display"></div>
+        <div id="chord-info-row">
+            <div id="chord-display"></div>
+            <span id="key-display"></span>
+        </div>
+        <canvas id="tension-contour"></canvas>
         <div id="timeline-row">
             <span id="time-current">0:00</span>
             <input type="range" id="scrubber" min="0" max="1000" value="0" step="1">
             <span id="time-total">0:00</span>
         </div>
+    </div>
+
+    <div id="cof-panel">
+        <canvas id="cof-glyph" width="240" height="240"></canvas>
+        <div id="cof-chord-label"></div>
+    </div>
+
+    <div id="tonnetz-panel">
+        <canvas id="tonnetz-canvas" width="400" height="320"></canvas>
     </div>
 
     <div id="canvas-container"></div>
@@ -280,6 +355,553 @@
             silence: '#333333',
         };
         const GREY_COLOR = new THREE.Color('#222222');
+
+        // --- Circle of Fifths data & chord helpers ---
+        const CIRCLE_OF_FIFTHS_ORDER = ['C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#', 'G#', 'D#', 'A#', 'F'];
+        const NOTE_NAMES_JS = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+        const COF_POSITION = {};  // pitch class index → CoF position (0-11)
+        NOTE_NAMES_JS.forEach((note, i) => {
+            COF_POSITION[i] = CIRCLE_OF_FIFTHS_ORDER.indexOf(note);
+        });
+
+        const CHORD_INTERVALS = {
+            'maj': [0,4,7], 'min': [0,3,7], 'dim': [0,3,6], 'aug': [0,4,8],
+            'dom7': [0,4,7,10], 'maj7': [0,4,7,11], 'min7': [0,3,7,10],
+            '7': [0,4,7,10], 'sus4': [0,5,7], 'sus2': [0,2,7],
+            'min7b5': [0,3,6,10], 'dim7': [0,3,6,9],
+        };
+
+        const CHORD_DISSONANCE_JS = {
+            'maj': 0.1, 'min': 0.15, 'sus4': 0.2, 'sus2': 0.2,
+            'maj7': 0.35, 'dom7': 0.4, '7': 0.4, 'min7': 0.45,
+            'aug': 0.6, 'dim': 0.65, 'min7b5': 0.75, 'dim7': 0.85,
+        };
+
+        // CoF hue: position * 30 degrees (red → yellow → green → cyan → blue → magenta)
+        const COF_HUES = {};
+        CIRCLE_OF_FIFTHS_ORDER.forEach((note, i) => {
+            COF_HUES[note] = i * 30;
+        });
+
+        function parseChordName(name) {
+            if (!name || name === 'N') return null;
+            // Extract root (1 or 2 chars: letter + optional #)
+            let root, type;
+            if (name.length > 1 && name[1] === '#') {
+                root = name.substring(0, 2);
+                type = name.substring(2);
+            } else {
+                root = name.substring(0, 1);
+                type = name.substring(1);
+            }
+            if (!type) type = 'maj';
+            const rootIdx = NOTE_NAMES_JS.indexOf(root);
+            if (rootIdx < 0) return null;
+            const intervals = CHORD_INTERVALS[type] || CHORD_INTERVALS['maj'];
+            const pitchClasses = intervals.map(iv => (rootIdx + iv) % 12);
+            return { root, rootIdx, type, intervals, pitchClasses };
+        }
+
+        // Dissonance color: teal → yellow → red
+        function dissonanceColor(score) {
+            // 0..0.5 → teal to yellow, 0.5..1 → yellow to red
+            let r, g, b;
+            if (score <= 0.5) {
+                const t = score / 0.5;
+                // teal (#00CED1) → yellow (#FFD700)
+                r = Math.round(0 + t * 255);
+                g = Math.round(206 + t * (215 - 206));
+                b = Math.round(209 - t * 209);
+            } else {
+                const t = (score - 0.5) / 0.5;
+                // yellow (#FFD700) → red (#FF4444)
+                r = 255;
+                g = Math.round(215 - t * (215 - 68));
+                b = Math.round(0 + t * 68);
+            }
+            return `rgb(${r},${g},${b})`;
+        }
+
+        // === Tonnetz Grid Panel (Bergstrom-style hex grid, highlights current chord) ===
+        const TONNETZ_W = 200;
+        const TONNETZ_H = 160;
+        let tonnetzCache = null;
+        let tonnetzNodes = [];
+        let tonnetzPCPos = {};  // pc → [{sx, sy}]
+
+        function renderTonnetzPanel() {
+            const canvas = document.getElementById('tonnetz-canvas');
+            if (!canvas || !vizData) return;
+            const ctx = canvas.getContext('2d');
+            const dpr = window.devicePixelRatio || 1;
+            const w = TONNETZ_W;
+            const h = TONNETZ_H;
+            canvas.width = w * dpr;
+            canvas.height = h * dpr;
+            canvas.style.width = w + 'px';
+            canvas.style.height = h + 'px';
+            ctx.scale(dpr, dpr);
+
+            ctx.fillStyle = '#1a1a22';
+            ctx.fillRect(0, 0, w, h);
+
+            // Show the panel
+            document.getElementById('tonnetz-panel').style.display = 'block';
+
+            const keyRoot = vizData.key ? vizData.key.key_root : 0;
+
+            // Grid geometry — scaled down for the smaller panel
+            const cellW = 28;
+            const rowH = 20;
+            const nRows = 7;
+            const bigR = 8;
+            const dotR = 1.5;
+
+            const startPC0 = ((keyRoot + 10) % 12 + 12) % 12;
+
+            const centerX = w / 2;
+            const centerY = h / 2;
+            const offsetX = centerX;
+            const offsetY = centerY - 3 * rowH;
+
+            const colMin = Math.floor(-centerX / cellW) - 2;
+            const colMax = Math.ceil(centerX / cellW) + 2;
+
+            // Build grid
+            tonnetzNodes = [];
+            tonnetzPCPos = {};
+            for (let p = 0; p < 12; p++) tonnetzPCPos[p] = [];
+            const nodeMap = {};
+
+            for (let row = 0; row < nRows; row++) {
+                for (let col = colMin; col <= colMax; col++) {
+                    const isOdd = row % 2 === 1;
+                    const sx = offsetX + (col + (isOdd ? 0.5 : 0)) * cellW;
+                    const sy = offsetY + row * rowH;
+                    if (sx < -cellW || sx > w + cellW) continue;
+                    const pc = (((startPC0 - Math.floor(row / 2) * 7 - (row % 2) * 3 + col) % 12) + 12) % 12;
+                    const node = { col, row, pc, sx, sy };
+                    tonnetzNodes.push(node);
+                    tonnetzPCPos[pc].push({ sx, sy });
+                    nodeMap[`${col},${row}`] = node;
+                }
+            }
+
+            // --- Draw connecting lines + midpoint dots ---
+            ctx.strokeStyle = 'rgba(255,255,255,0.1)';
+            ctx.lineWidth = 0.8;
+            const midpoints = [];
+
+            for (const n of tonnetzNodes) {
+                const isOdd = n.row % 2 === 1;
+
+                // Horizontal right
+                const hr = nodeMap[`${n.col + 1},${n.row}`];
+                if (hr) {
+                    ctx.beginPath(); ctx.moveTo(n.sx, n.sy); ctx.lineTo(hr.sx, hr.sy); ctx.stroke();
+                    midpoints.push({ x: (n.sx + hr.sx) / 2, y: (n.sy + hr.sy) / 2 });
+                }
+
+                // Down-right
+                if (n.row < nRows - 1) {
+                    const dr = nodeMap[`${n.col + (isOdd ? 1 : 0)},${n.row + 1}`];
+                    if (dr) {
+                        ctx.beginPath(); ctx.moveTo(n.sx, n.sy); ctx.lineTo(dr.sx, dr.sy); ctx.stroke();
+                        midpoints.push({ x: (n.sx + dr.sx) / 2, y: (n.sy + dr.sy) / 2 });
+                    }
+                }
+
+                // Down-left
+                if (n.row < nRows - 1) {
+                    const dl = nodeMap[`${n.col + (isOdd ? 0 : -1)},${n.row + 1}`];
+                    if (dl) {
+                        ctx.beginPath(); ctx.moveTo(n.sx, n.sy); ctx.lineTo(dl.sx, dl.sy); ctx.stroke();
+                        midpoints.push({ x: (n.sx + dl.sx) / 2, y: (n.sy + dl.sy) / 2 });
+                    }
+                }
+            }
+
+            // Midpoint dots
+            ctx.fillStyle = 'rgba(255,255,255,0.12)';
+            for (const mp of midpoints) {
+                ctx.beginPath();
+                ctx.arc(mp.x, mp.y, dotR, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // --- Draw note circles ---
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            for (const n of tonnetzNodes) {
+                // Filled circle with outline
+                ctx.beginPath();
+                ctx.arc(n.sx, n.sy, bigR, 0, Math.PI * 2);
+                ctx.fillStyle = '#1a1a22';
+                ctx.fill();
+                ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+
+                // Note label
+                ctx.font = '7px Courier New';
+                ctx.fillStyle = 'rgba(255,255,255,0.3)';
+                ctx.fillText(NOTE_NAMES_JS[n.pc], n.sx, n.sy);
+            }
+
+            tonnetzCache = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        }
+
+        function updateTonnetzChord(time) {
+            const canvas = document.getElementById('tonnetz-canvas');
+            if (!canvas || !tonnetzCache || !vizData) return;
+            const ctx = canvas.getContext('2d');
+            const dpr = window.devicePixelRatio || 1;
+            const w = canvas.width / dpr;
+
+            ctx.putImageData(tonnetzCache, 0, 0);
+
+            const seg = lookupChord(time);
+            if (!seg) return;
+
+            const parsed = parseChordName(seg.chord);
+            if (!parsed) return;
+
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.scale(dpr, dpr);
+
+            const rootPC = parsed.rootIdx;
+            const intervals = parsed.intervals;  // e.g. [0,4,7] or [0,4,7,10]
+            const chordPCs = parsed.pitchClasses;
+            const bigR = 8;
+
+            // Separate triad (first 3 notes) from extensions (4th note onward)
+            const triadPCs = chordPCs.slice(0, 3);
+            const extPCs = chordPCs.slice(3);
+
+            // Find root instance nearest to grid center
+            const cx = w / 2, cy = TONNETZ_H / 2;
+            let bestRoot = null;
+            let bestDist = Infinity;
+            for (const p of (tonnetzPCPos[rootPC] || [])) {
+                const d = Math.hypot(p.sx - cx, p.sy - cy);
+                if (d < bestDist) { bestDist = d; bestRoot = p; }
+            }
+            if (!bestRoot) { ctx.restore(); return; }
+
+            // Build triad cluster (root + 2 nearest triad notes)
+            const triad = [{ sx: bestRoot.sx, sy: bestRoot.sy, pc: rootPC, isRoot: true }];
+            for (const pc of triadPCs) {
+                if (pc === rootPC) continue;
+                let nearest = null;
+                let nearDist = Infinity;
+                for (const p of (tonnetzPCPos[pc] || [])) {
+                    const d = Math.hypot(p.sx - bestRoot.sx, p.sy - bestRoot.sy);
+                    if (d < nearDist) { nearDist = d; nearest = p; }
+                }
+                if (nearest) triad.push({ sx: nearest.sx, sy: nearest.sy, pc, isRoot: false });
+            }
+            if (triad.length < 2) { ctx.restore(); return; }
+
+            // Build extension notes (find nearest to any triad note)
+            const extensions = [];
+            for (const pc of extPCs) {
+                let nearest = null;
+                let nearDist = Infinity;
+                let nearestTriadNode = null;
+                for (const p of (tonnetzPCPos[pc] || [])) {
+                    for (const tn of triad) {
+                        const d = Math.hypot(p.sx - tn.sx, p.sy - tn.sy);
+                        if (d < nearDist) { nearDist = d; nearest = p; nearestTriadNode = tn; }
+                    }
+                }
+                if (nearest) extensions.push({
+                    sx: nearest.sx, sy: nearest.sy, pc, isRoot: false,
+                    anchorX: nearestTriadNode.sx, anchorY: nearestTriadNode.sy
+                });
+            }
+
+            // --- Draw triad triangle ---
+            if (triad.length >= 3) {
+                // Sort triad by angle for proper triangle winding
+                const tCentX = triad.reduce((s, p) => s + p.sx, 0) / triad.length;
+                const tCentY = triad.reduce((s, p) => s + p.sy, 0) / triad.length;
+                const sorted = [...triad].sort((a, b) =>
+                    Math.atan2(a.sy - tCentY, a.sx - tCentX) - Math.atan2(b.sy - tCentY, b.sx - tCentX)
+                );
+
+                // Triangle fill
+                ctx.beginPath();
+                ctx.moveTo(sorted[0].sx, sorted[0].sy);
+                ctx.lineTo(sorted[1].sx, sorted[1].sy);
+                ctx.lineTo(sorted[2].sx, sorted[2].sy);
+                ctx.closePath();
+                ctx.fillStyle = 'rgba(255,255,255,0.12)';
+                ctx.fill();
+
+                // Triangle edges
+                ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.moveTo(sorted[0].sx, sorted[0].sy);
+                ctx.lineTo(sorted[1].sx, sorted[1].sy);
+                ctx.lineTo(sorted[2].sx, sorted[2].sy);
+                ctx.closePath();
+                ctx.stroke();
+            } else {
+                // Only 2 notes (e.g. power chord) — draw a line
+                ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.moveTo(triad[0].sx, triad[0].sy);
+                ctx.lineTo(triad[1].sx, triad[1].sy);
+                ctx.stroke();
+            }
+
+            // --- Draw extension lines (single dangling line from nearest triad note) ---
+            for (const ext of extensions) {
+                ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.moveTo(ext.anchorX, ext.anchorY);
+                ctx.lineTo(ext.sx, ext.sy);
+                ctx.stroke();
+            }
+
+            // --- Draw nodes ---
+            const allNodes = [...triad, ...extensions];
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+
+            for (const p of allNodes) {
+                // Filled white circle
+                ctx.beginPath();
+                ctx.arc(p.sx, p.sy, bigR, 0, Math.PI * 2);
+                ctx.fillStyle = '#fff';
+                ctx.fill();
+
+                // Note label
+                ctx.font = 'bold 8px Courier New';
+                ctx.fillStyle = '#1a1a22';
+                ctx.fillText(NOTE_NAMES_JS[p.pc], p.sx, p.sy);
+
+                // Root: concentric ring
+                if (p.isRoot) {
+                    ctx.beginPath();
+                    ctx.arc(p.sx, p.sy, bigR + 3, 0, Math.PI * 2);
+                    ctx.strokeStyle = '#fff';
+                    ctx.lineWidth = 1.2;
+                    ctx.stroke();
+                }
+            }
+
+            ctx.restore();
+        }
+
+        // --- Tension Contour Line ---
+        let tensionContourCache = null;
+        const CONTOUR_H = 34;
+
+        function renderTensionContour() {
+            const canvas = document.getElementById('tension-contour');
+            if (!canvas || !vizData || !vizData.chords || vizData.chords.length === 0) return;
+            const ctx = canvas.getContext('2d');
+            const dpr = window.devicePixelRatio || 1;
+            const rect = canvas.parentElement.getBoundingClientRect();
+            canvas.width = rect.width * dpr;
+            canvas.height = CONTOUR_H * dpr;
+            canvas.style.width = rect.width + 'px';
+            canvas.style.height = CONTOUR_H + 'px';
+            ctx.scale(dpr, dpr);
+
+            const w = rect.width;
+            const h = CONTOUR_H;
+            const dur = vizData.duration;
+            if (dur <= 0) return;
+
+            ctx.clearRect(0, 0, w, h);
+
+            // Build tension points at segment midpoints
+            const points = [];
+            for (const seg of vizData.chords) {
+                const midTime = (seg.start + seg.end) / 2;
+                const tension = seg.tension !== undefined ? seg.tension : (seg.dissonance || 0.5);
+                points.push({ x: (midTime / dur) * w, y: tension });
+            }
+            if (points.length > 0) {
+                points.unshift({ x: 0, y: points[0].y });
+                points.push({ x: w, y: points[points.length - 1].y });
+            }
+
+            // Subtle grid lines
+            ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+            ctx.lineWidth = 0.5;
+            for (const level of [0.25, 0.5, 0.75]) {
+                const gy = h - level * h;
+                ctx.beginPath();
+                ctx.moveTo(0, gy);
+                ctx.lineTo(w, gy);
+                ctx.stroke();
+            }
+
+            // Gradient fill
+            const grad = ctx.createLinearGradient(0, h, 0, 0);
+            grad.addColorStop(0, 'rgba(0,206,209,0.6)');
+            grad.addColorStop(0.5, 'rgba(255,215,0,0.6)');
+            grad.addColorStop(1, 'rgba(255,68,68,0.6)');
+
+            if (points.length >= 2) {
+                // Filled area with Catmull-Rom spline
+                ctx.beginPath();
+                ctx.moveTo(points[0].x, h);
+                ctx.lineTo(points[0].x, h - points[0].y * h);
+                for (let i = 0; i < points.length - 1; i++) {
+                    const p0 = points[Math.max(i - 1, 0)];
+                    const p1 = points[i];
+                    const p2 = points[i + 1];
+                    const p3 = points[Math.min(i + 2, points.length - 1)];
+                    const t = 0.5;
+                    ctx.bezierCurveTo(
+                        p1.x + (p2.x - p0.x) * t / 3,
+                        h - (p1.y + (p2.y - p0.y) * t / 3) * h,
+                        p2.x - (p3.x - p1.x) * t / 3,
+                        h - (p2.y - (p3.y - p1.y) * t / 3) * h,
+                        p2.x, h - p2.y * h
+                    );
+                }
+                ctx.lineTo(points[points.length - 1].x, h);
+                ctx.closePath();
+                ctx.fillStyle = grad;
+                ctx.fill();
+
+                // White stroke
+                ctx.beginPath();
+                ctx.moveTo(points[0].x, h - points[0].y * h);
+                for (let i = 0; i < points.length - 1; i++) {
+                    const p0 = points[Math.max(i - 1, 0)];
+                    const p1 = points[i];
+                    const p2 = points[i + 1];
+                    const p3 = points[Math.min(i + 2, points.length - 1)];
+                    const t = 0.5;
+                    ctx.bezierCurveTo(
+                        p1.x + (p2.x - p0.x) * t / 3,
+                        h - (p1.y + (p2.y - p0.y) * t / 3) * h,
+                        p2.x - (p3.x - p1.x) * t / 3,
+                        h - (p2.y - (p3.y - p1.y) * t / 3) * h,
+                        p2.x, h - p2.y * h
+                    );
+                }
+                ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            }
+
+            tensionContourCache = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        }
+
+        function updateTensionPlayhead(time) {
+            const canvas = document.getElementById('tension-contour');
+            if (!canvas || !tensionContourCache || !vizData) return;
+            const ctx = canvas.getContext('2d');
+            const dpr = window.devicePixelRatio || 1;
+            const w = canvas.width / dpr;
+            const dur = vizData.duration;
+            if (dur <= 0) return;
+
+            ctx.putImageData(tensionContourCache, 0, 0);
+
+            const x = (time / dur) * w;
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.scale(dpr, dpr);
+            ctx.fillStyle = 'rgba(255,255,255,0.9)';
+            ctx.fillRect(x - 1, 0, 2, CONTOUR_H);
+            ctx.restore();
+        }
+
+        // --- Radial Circle-of-Fifths Glyph (bottom-right panel) ---
+        let lastGlyphChord = null;
+
+        function renderChordGlyph(chordName) {
+            const canvas = document.getElementById('cof-glyph');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            const dpr = window.devicePixelRatio || 1;
+            const W = 240, H = 240;
+            canvas.width = W * dpr;
+            canvas.height = H * dpr;
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+            const cx = W/2, cy = H/2;
+            const outerR = 54;
+            const innerR = 18;
+            const wedgeAngle = (2 * Math.PI) / 12;
+
+            ctx.clearRect(0, 0, W, H);
+
+            const parsed = parseChordName(chordName);
+            const activePCs = parsed ? new Set(parsed.pitchClasses) : new Set();
+            const diss = parsed && CHORD_DISSONANCE_JS[parsed.type] !== undefined
+                ? CHORD_DISSONANCE_JS[parsed.type] : 0.5;
+
+            // Border ring: consonance = teal, dissonance = red
+            ctx.beginPath();
+            ctx.arc(cx, cy, outerR + 6, 0, Math.PI * 2);
+            ctx.strokeStyle = dissonanceColor(diss);
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            // Draw 12 wedges arranged by Circle of Fifths
+            for (let cofPos = 0; cofPos < 12; cofPos++) {
+                const pcIdx = NOTE_NAMES_JS.indexOf(CIRCLE_OF_FIFTHS_ORDER[cofPos]);
+                const startAngle = cofPos * wedgeAngle - Math.PI / 2 - wedgeAngle / 2;
+                const endAngle = startAngle + wedgeAngle;
+                const isActive = activePCs.has(pcIdx);
+                const radius = isActive ? outerR : innerR;
+
+                ctx.beginPath();
+                ctx.moveTo(cx, cy);
+                ctx.arc(cx, cy, radius, startAngle, endAngle);
+                ctx.closePath();
+
+                if (isActive) {
+                    const hue = COF_HUES[CIRCLE_OF_FIFTHS_ORDER[cofPos]];
+                    ctx.fillStyle = `hsl(${hue}, 80%, 55%)`;
+                    ctx.fill();
+                    ctx.strokeStyle = `hsl(${hue}, 90%, 70%)`;
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                } else {
+                    ctx.fillStyle = 'rgba(60,60,60,0.3)';
+                    ctx.fill();
+                    ctx.strokeStyle = 'rgba(100,100,100,0.4)';
+                    ctx.lineWidth = 0.5;
+                    ctx.stroke();
+                }
+
+                // Note labels on the outer ring for active wedges
+                if (isActive) {
+                    const labelAngle = cofPos * wedgeAngle - Math.PI / 2;
+                    const labelR = outerR + 16;
+                    const lx = cx + Math.cos(labelAngle) * labelR;
+                    const ly = cy + Math.sin(labelAngle) * labelR;
+                    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+                    ctx.font = '9px Courier New';
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(CIRCLE_OF_FIFTHS_ORDER[cofPos], lx, ly);
+                }
+            }
+
+            // Center: root letter
+            if (parsed) {
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 20px Courier New';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(parsed.root, cx, cy);
+            }
+        }
 
         // Three.js setup
         const scene = new THREE.Scene();
@@ -680,14 +1302,24 @@
 
             poppingspheres = [];
 
-            // Show timeline
+            // Show timeline + CoF panel
             document.getElementById('timeline').style.display = 'block';
+            document.getElementById('cof-panel').style.display = 'block';
             document.getElementById('time-total').textContent = formatTime(duration);
             document.getElementById('time-current').textContent = '0:00';
             scrubber.value = 0;
 
             // Render harmonic analysis displays
             updateChordDisplay(0);
+            renderTonnetzPanel();
+            updateTonnetzChord(0);
+            renderTensionContour();
+            updateTensionPlayhead(0);
+
+            // Display key estimation
+            if (vizData.key) {
+                document.getElementById('key-display').textContent = 'key: ' + vizData.key.key_name;
+            }
 
             updateStatus('ready — press PLAY');
             document.getElementById('playBtn').classList.add('active');
@@ -820,6 +1452,8 @@
                 updateTimeline();
                 const ct = getCurrentTime();
                 updateChordDisplay(ct);
+                updateTonnetzChord(ct);
+                updateTensionPlayhead(ct);
             }
 
             controls.update();
@@ -854,13 +1488,25 @@
 
         function updateChordDisplay(time) {
             const el = document.getElementById('chord-display');
+            const cofLabel = document.getElementById('cof-chord-label');
             const seg = lookupChord(time);
             if (seg) {
                 el.textContent = seg.chord;
-                // Dim if low confidence
                 el.style.opacity = 0.4 + seg.confidence * 0.6;
+                // Update CoF glyph only when chord changes
+                if (seg.chord !== lastGlyphChord) {
+                    lastGlyphChord = seg.chord;
+                    renderChordGlyph(seg.chord);
+                    if (cofLabel) cofLabel.textContent = seg.chord;
+                }
             } else {
                 el.textContent = '';
+                if (cofLabel) cofLabel.textContent = '';
+                if (lastGlyphChord !== null) {
+                    lastGlyphChord = null;
+                    const cc = document.getElementById('cof-glyph');
+                    if (cc) cc.getContext('2d').clearRect(0, 0, cc.width, cc.height);
+                }
             }
         }
 
@@ -939,6 +1585,8 @@
 
             // Update harmonic displays
             updateChordDisplay(time);
+            updateTonnetzChord(time);
+            updateTensionPlayhead(time);
         }
 
         scrubber.addEventListener('input', () => {
@@ -949,6 +1597,15 @@
 
         scrubber.addEventListener('change', () => {
             isScrubbing = false;
+        });
+
+        // Click-to-seek on tension contour
+        document.getElementById('tension-contour').addEventListener('click', (e) => {
+            if (!vizData || duration <= 0) return;
+            const rect = e.target.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const frac = x / rect.width;
+            seekTo(Math.max(0, Math.min(duration, frac * duration)));
         });
 
         function updateTimeline() {
@@ -1107,6 +1764,13 @@
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
             renderer.setSize(window.innerWidth, window.innerHeight);
+            renderTonnetzPanel();
+            renderTensionContour();
+            if (vizData) {
+                const ct = getCurrentTime();
+                updateTonnetzChord(ct);
+                updateTensionPlayhead(ct);
+            }
         });
 
         animate();
