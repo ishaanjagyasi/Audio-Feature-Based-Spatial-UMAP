@@ -1,60 +1,63 @@
-![Vocal Manifold Visualizer](Repo_img.png)
-
 # Vocal Manifold Visualizer
 
-This system transforms audio into an interactive 3D visualization by analyzing the spectral characteristics of sound over time. Rather than displaying a traditional waveform or spectrogram, it creates a spatial map where the geometry itself represents sonic similarity, allowing you to see the "shape" of a voice or musical performance.
+A browser-only application that transforms audio into an interactive 3D visualization. Upload a song, and it separates the stems, extracts acoustic features, detects chords, and projects everything into a navigable 3D manifold — all running entirely in the browser with no backend.
 
-## How the Audio is Analyzed
+## Pipeline
 
-The audio file is divided into small overlapping frames (windows of 2048 samples with 512-sample hops), and each frame is analyzed to extract meaningful acoustic features:
+1. **Source Separation** — Demucs v4 (WASM) splits audio into 4 stems: drums, bass, vocals, other
+2. **Feature Extraction** — Meyda.js computes per-frame MFCCs (13), chroma (12), spectral centroid, and RMS energy
+3. **Harmonic Analysis** — Template-based chord detection and Krumhansl-Kessler key estimation from chroma features
+4. **Dimensionality Reduction** — UMAP projects 25D feature vectors (MFCCs + chroma) into 3D space
+5. **Visualization** — Three.js renders the manifold with synchronized harmonic panels
 
-- **MFCCs (Mel-Frequency Cepstral Coefficients)**: A set of 13 coefficients that capture the timbral characteristics of sound. MFCCs approximate how the human ear perceives frequency content, making them effective at distinguishing different vowel sounds, vocal textures, and tonal qualities. They are widely used in speech recognition and music information retrieval.
+## Visualization Panels
 
-- **Chroma Features**: A 12-dimensional vector representing the energy distribution across the 12 pitch classes (C, C#, D, ... B). This captures the harmonic and melodic content of the sound, independent of octave. Chroma features help identify tonal centers and pitch patterns in the audio.
+- **3D Manifold** — Points colored by stem, sized by loudness, connected by temporal trajectory lines
+- **Tonnetz Grid** — Hexagonal pitch grid with Isochords-style chord shapes (triangles for triads, lines for extensions)
+- **Circle of Fifths** — Highlights current chord root position
+- **Tension Contour** — Color-coded timeline showing harmonic tension (tonal distance + dissonance)
+- **Chord Display** — Current chord name and detected key
 
-- **Spectral Centroid**: The "center of mass" of the frequency spectrum, indicating whether the sound energy is concentrated in lower or higher frequencies. A higher centroid means a brighter, sharper sound; a lower centroid indicates a darker, warmer tone.
+## Setup
 
-- **RMS Energy**: The root mean square of the signal amplitude, representing the perceived loudness or intensity of each frame.
+```bash
+cd frontend
+npm install
+cp node_modules/demucs-wasm/demucs_onnx_simd.* js/
+```
 
-## Dimensionality Reduction with UMAP
+Download the Demucs model weights (~52MB) into `frontend/models/`:
+```bash
+mkdir -p models
+curl -L -o models/htdemucs.ort.gzipped \
+  https://github.com/nicholasgasior/demucs-wasm-builds/releases/download/v1.0.0/htdemucs.ort.gz
+```
 
-Each audio frame produces a 25-dimensional feature vector (13 MFCCs + 12 chroma values). To visualize this in 3D space, we use UMAP (Uniform Manifold Approximation and Projection), a dimensionality reduction algorithm that compresses high-dimensional data while preserving local neighborhood relationships.
+## Run
 
-The key property of UMAP is that frames with similar acoustic content end up positioned close together in 3D space, while frames with different spectral characteristics are placed far apart. This means:
+```bash
+python3 serve.py
+```
 
-- Repeated syllables, sustained vowels, or consistent timbres will form tight clusters
-- Transitions between different sounds create trajectories through the space
-- Distinct phonemes, pitch shifts, or textural changes occupy separate regions of the manifold
+Open **http://localhost:8080** in a modern browser (Chrome 91+, Firefox 89+, Safari 16.4+).
 
-## Visual Mapping
+## Project Structure
 
-The extracted features are mapped to visual properties as follows:
+```
+frontend/
+  index.html           # Complete single-page application
+  serve.py             # Dev server with correct WASM MIME types
+  js/
+    demucs-worker.js   # Web Worker for Demucs inference
+    demucs_onnx_simd.js   # Emscripten JS glue (from npm)
+    demucs_onnx_simd.wasm # WASM binary (from npm)
+  models/
+    htdemucs.ort.gzipped  # Demucs v4 model weights (~52MB)
+```
 
-| Visual Property | Mapped Feature | Description |
-|-----------------|----------------|-------------|
-| **Position (X, Y, Z)** | UMAP projection of MFCCs + Chroma | Represents timbral and harmonic similarity across the entire audio file |
-| **Color** | Spectral Centroid | Purple/magenta for lower frequencies (darker sounds), cyan/green for higher frequencies (brighter sounds) |
-| **Size** | RMS Energy | Louder moments produce larger spheres, quieter moments produce smaller ones |
-| **Opacity** | RMS Energy | Quieter frames appear more transparent, louder moments are more solid |
-| **Trajectory Line** | Temporal order | Connects all points chronologically, showing how sound evolves through feature space |
+## Tech Stack
 
-## Interactivity
-
-- **Auto-rotation**: The visualization rotates slowly on its vertical axis, allowing observation from different angles
-- **Manual orbit**: Click and drag to rotate the camera freely
-- **Zoom**: Scroll to zoom in and out
-- **Playback controls**: Use play/reset to watch the visualization build progressively as the audio plays
-
-## Technical Stack
-
-- **Three.js**: 3D rendering and scene management
-- **Meyda**: Real-time audio feature extraction
-- **UMAP-js**: Dimensionality reduction for manifold projection
-
-## Usage
-
-1. Open the HTML file in a browser (served via local server for best results)
-2. Click "Choose file" and select an audio file
-3. Wait for feature extraction and UMAP computation to complete
-4. Press "Play" to watch the visualization build in sync with the audio
-5. Use "Reset" to clear and replay
+- **Demucs WASM** — Neural source separation in the browser
+- **Meyda.js** — Audio feature extraction
+- **umap-js** — Dimensionality reduction
+- **Three.js** — 3D rendering
