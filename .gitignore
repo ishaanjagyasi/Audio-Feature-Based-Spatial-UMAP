@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+stems/
+*.pyc
+node_modules/
+frontend/models/
+frontend/js/demucs_onnx_simd.wasm
+frontend/js/demucs_onnx_simd.js
+Music_to_Try/
+*.pdf
+miniconda.sh

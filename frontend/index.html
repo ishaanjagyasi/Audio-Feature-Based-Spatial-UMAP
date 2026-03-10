@@ -1,0 +1,1087 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vocal Manifold — Browser Edition</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/meyda@5.6.3/dist/web/meyda.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/umap-js@1.4.0/lib/umap-js.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Courier New', monospace; color: #fff; }
+        #canvas-container { position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
+        #ui {
+            position: fixed; top: 20px; left: 20px; z-index: 10;
+            background: rgba(0,0,0,0.85); padding: 20px; border: 1px solid #333;
+            border-radius: 4px; max-width: 340px;
+        }
+        h1 { font-size: 13px; margin: 0 0 15px 0; text-transform: uppercase; letter-spacing: 2px; color: #0ff; }
+        input[type="file"] { display: block; margin-bottom: 10px; color: #fff; font-size: 11px; }
+        button {
+            background: #0ff; color: #000; border: none; padding: 8px 16px;
+            font-family: inherit; font-size: 11px; font-weight: bold; cursor: pointer;
+            margin-right: 8px; opacity: 0.3; pointer-events: none;
+        }
+        button.active { opacity: 1; pointer-events: auto; }
+        button:hover.active { background: #fff; }
+        #status { font-size: 11px; color: #888; margin-top: 10px; }
+        #progress-bar { width: 100%; height: 3px; background: #222; margin-top: 8px; border-radius: 2px; overflow: hidden; display: none; }
+        #progress-fill { height: 100%; background: #0ff; width: 0%; transition: width 0.3s; }
+        #progress-detail { font-size: 10px; color: #555; margin-top: 4px; display: none; }
+
+        #timeline {
+            position: fixed; bottom: 0; left: 0; right: 0; z-index: 20;
+            background: rgba(0,0,0,0.9); padding: 10px 20px 14px 20px;
+            border-top: 1px solid #222; display: none;
+        }
+        #chord-info-row { display: flex; align-items: center; gap: 16px; margin-bottom: 6px; }
+        #chord-display { font-size: 18px; font-weight: bold; color: #fff; letter-spacing: 1px; }
+        #key-display { font-size: 11px; color: #0ff; text-transform: uppercase; letter-spacing: 1px; }
+        #tension-contour { width: 100%; height: 34px; display: block; cursor: pointer; margin-bottom: 4px; border-radius: 2px; }
+        #timeline-row { display: flex; align-items: center; gap: 12px; }
+        #timeline-row span { font-size: 11px; color: #888; min-width: 40px; }
+        #scrubber { flex: 1; -webkit-appearance: none; background: #222; height: 3px; border-radius: 2px; cursor: pointer; }
+        #scrubber::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; background: #0ff; border-radius: 50%; cursor: pointer; }
+
+        #cof-panel {
+            position: fixed; bottom: 305px; right: 20px; z-index: 20;
+            background: rgba(0,0,0,0.85); border: 1px solid #333; border-radius: 4px;
+            padding: 10px; display: none; text-align: center;
+        }
+        #cof-glyph { width: 120px; height: 120px; display: block; margin: 0 auto; }
+        #cof-chord-label { font-size: 14px; font-weight: bold; color: #0ff; letter-spacing: 2px; margin-top: 6px; }
+
+        #tonnetz-panel {
+            position: fixed; bottom: 120px; right: 20px; z-index: 20;
+            background: rgba(0,0,0,0.85); border: 1px solid #333; border-radius: 4px;
+            padding: 8px; display: none; text-align: center;
+        }
+        #tonnetz-canvas { width: 200px; height: 160px; display: block; }
+
+        #legend {
+            position: fixed; bottom: 120px; left: 20px; z-index: 10;
+            background: rgba(0,0,0,0.85); padding: 15px; border: 1px solid #333;
+            border-radius: 4px; font-size: 10px; display: none;
+        }
+        #legend h2 { font-size: 11px; margin: 0 0 10px 0; color: #0ff; text-transform: uppercase; letter-spacing: 1px; }
+        .legend-item { display: flex; align-items: center; margin: 6px 0; cursor: pointer; }
+        .legend-item:hover span { color: #fff; }
+        .legend-swatch { width: 12px; height: 12px; border-radius: 50%; margin-right: 8px; }
+        .legend-item span { color: #aaa; font-size: 11px; text-transform: capitalize; }
+
+        audio { display: none; }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <h1>Vocal Manifold</h1>
+        <input type="file" id="fileInput" accept="audio/*">
+        <div>
+            <button id="playBtn">PLAY</button>
+            <button id="resetBtn">RESET</button>
+        </div>
+        <div id="status">Upload an audio file to begin</div>
+        <div id="progress-bar"><div id="progress-fill"></div></div>
+        <div id="progress-detail"></div>
+    </div>
+
+    <div id="legend">
+        <h2>Stems</h2>
+        <div class="legend-item" data-stem="drums"><div class="legend-swatch" style="background: #FF3366;"></div><span>Drums</span></div>
+        <div class="legend-item" data-stem="bass"><div class="legend-swatch" style="background: #FF6633;"></div><span>Bass</span></div>
+        <div class="legend-item" data-stem="vocals"><div class="legend-swatch" style="background: #33CCFF;"></div><span>Vocals</span></div>
+        <div class="legend-item" data-stem="other"><div class="legend-swatch" style="background: #9933FF;"></div><span>Other</span></div>
+    </div>
+
+    <div id="timeline">
+        <div id="chord-info-row">
+            <div id="chord-display"></div>
+            <span id="key-display"></span>
+        </div>
+        <canvas id="tension-contour"></canvas>
+        <div id="timeline-row">
+            <span id="time-current">0:00</span>
+            <input type="range" id="scrubber" min="0" max="1000" value="0" step="1">
+            <span id="time-total">0:00</span>
+        </div>
+    </div>
+
+    <div id="cof-panel">
+        <canvas id="cof-glyph" width="240" height="240"></canvas>
+        <div id="cof-chord-label"></div>
+    </div>
+
+    <div id="tonnetz-panel">
+        <canvas id="tonnetz-canvas" width="400" height="320"></canvas>
+    </div>
+
+    <div id="canvas-container"></div>
+    <audio id="audio"></audio>
+
+    <script>
+    // =====================================================================
+    //  CONSTANTS
+    // =====================================================================
+    const STEMS = ['drums', 'bass', 'other', 'vocals'];
+    const STEM_COLORS = {
+        drums:  new THREE.Color('#FF3366'),
+        bass:   new THREE.Color('#FF6633'),
+        vocals: new THREE.Color('#33CCFF'),
+        other:  new THREE.Color('#9933FF'),
+    };
+    const STEM_HEX = { drums: '#FF3366', bass: '#FF6633', vocals: '#33CCFF', other: '#9933FF' };
+    const FRAME_SIZE = 2048;
+    const HOP_SIZE = 512;
+    const SR = 44100;
+    const SILENCE_THRESHOLD = 0.01;
+
+    const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+    const CIRCLE_OF_FIFTHS_ORDER = ['C','G','D','A','E','B','F#','C#','G#','D#','A#','F'];
+
+    const CHORD_INTERVALS = {
+        'maj': [0,4,7], 'min': [0,3,7], 'dim': [0,3,6], 'aug': [0,4,8],
+        'dom7': [0,4,7,10], 'maj7': [0,4,7,11], 'min7': [0,3,7,10],
+        '7': [0,4,7,10], 'sus4': [0,5,7], 'sus2': [0,2,7],
+        'min7b5': [0,3,6,10], 'dim7': [0,3,6,9],
+    };
+    const CHORD_DISSONANCE = {
+        'maj': 0.1, 'min': 0.15, 'sus4': 0.2, 'sus2': 0.2,
+        'maj7': 0.35, 'dom7': 0.4, '7': 0.4, 'min7': 0.45,
+        'aug': 0.6, 'dim': 0.65, 'min7b5': 0.75, 'dim7': 0.85,
+    };
+    const COF_POSITION = {};
+    NOTE_NAMES.forEach((note, i) => { COF_POSITION[i] = CIRCLE_OF_FIFTHS_ORDER.indexOf(note); });
+
+    // =====================================================================
+    //  STATE
+    // =====================================================================
+    let vizData = null;  // { duration, stems, frames, chords, key }
+    let stemAudioBuffers = {};  // stem name → AudioBuffer
+    let originalFile = null;
+    let audioCtx = null;
+    let sourceNode = null;
+    let isPlaying = false;
+    let playStartTime = 0;
+    let pauseOffset = 0;
+
+    // =====================================================================
+    //  UI HELPERS
+    // =====================================================================
+    const playBtn = document.getElementById('playBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const scrubber = document.getElementById('scrubber');
+    const statusEl = document.getElementById('status');
+    const progressBar = document.getElementById('progress-bar');
+    const progressFill = document.getElementById('progress-fill');
+    const progressDetail = document.getElementById('progress-detail');
+
+    function updateStatus(msg) { statusEl.textContent = msg; }
+    function showProgress(pct, detail) {
+        progressBar.style.display = 'block';
+        progressFill.style.width = pct + '%';
+        if (detail) { progressDetail.style.display = 'block'; progressDetail.textContent = detail; }
+    }
+    function hideProgress() { progressBar.style.display = 'none'; progressDetail.style.display = 'none'; }
+    function formatTime(s) { const m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+
+    // =====================================================================
+    //  STEP 1: DEMUCS SOURCE SEPARATION
+    // =====================================================================
+    async function separateStems(file) {
+        updateStatus('Loading Demucs model (~54 MB)...');
+        showProgress(0, 'Downloading model weights...');
+
+        // Fetch model
+        const modelResp = await fetch('models/htdemucs.ort.gzipped');
+        if (!modelResp.ok) throw new Error('Failed to fetch model weights');
+        const modelBuffer = await modelResp.arrayBuffer();
+        showProgress(20, 'Model loaded. Initializing WASM...');
+
+        // Decode audio
+        updateStatus('Decoding audio...');
+        if (!audioCtx) audioCtx = new AudioContext({ sampleRate: SR });
+        const arrayBuf = await file.arrayBuffer();
+        const audioBuf = await audioCtx.decodeAudioData(arrayBuf);
+        const leftChannel = audioBuf.getChannelData(0);
+        const rightChannel = audioBuf.numberOfChannels > 1 ? audioBuf.getChannelData(1) : leftChannel;
+        showProgress(25, 'Audio decoded. Starting separation...');
+
+        // Create worker and run separation
+        return new Promise((resolve, reject) => {
+            const worker = new Worker('js/demucs-worker.js');
+
+            worker.onmessage = (e) => {
+                if (e.data.msg === 'PROGRESS_UPDATE') {
+                    const pct = 25 + Math.round(e.data.data * 70);
+                    showProgress(pct, `Separating stems... ${Math.round(e.data.data * 100)}%`);
+                } else if (e.data.msg === 'PROCESSING_DONE') {
+                    showProgress(95, 'Separation complete!');
+                    const waveforms = e.data.waveforms;
+                    // 4-stem output: [drums_L, drums_R, bass_L, bass_R, other_L, other_R, vocals_L, vocals_R]
+                    const stems = {};
+                    const stemNames = ['drums', 'bass', 'other', 'vocals'];
+                    for (let i = 0; i < 4; i++) {
+                        const left = new Float32Array(waveforms[i * 2]);
+                        const right = new Float32Array(waveforms[i * 2 + 1]);
+                        // Create mono mix for analysis
+                        const mono = new Float32Array(left.length);
+                        for (let j = 0; j < left.length; j++) mono[j] = (left[j] + right[j]) / 2;
+                        stems[stemNames[i]] = { left, right, mono };
+
+                        // Create AudioBuffer for playback
+                        const buf = audioCtx.createBuffer(2, left.length, SR);
+                        buf.getChannelData(0).set(left);
+                        buf.getChannelData(1).set(right);
+                        stemAudioBuffers[stemNames[i]] = buf;
+                    }
+                    worker.terminate();
+                    resolve(stems);
+                } else if (e.data.msg === 'WASM_ERROR') {
+                    worker.terminate();
+                    reject(new Error('WASM execution error'));
+                }
+            };
+
+            // Send model + audio to worker
+            worker.postMessage({
+                msg: 'LOAD_WASM',
+                model: 'demucs-free-4s',
+                modelBuffers: [modelBuffer]
+            });
+
+            // Small delay to let WASM init, then send audio
+            setTimeout(() => {
+                updateStatus('Separating stems (this may take a few minutes)...');
+                showProgress(30, 'Running Demucs WASM inference...');
+                worker.postMessage({
+                    msg: 'PROCESS_AUDIO',
+                    leftChannel: leftChannel,
+                    rightChannel: rightChannel,
+                    originalLength: leftChannel.length
+                });
+            }, 1000);
+        });
+    }
+
+    // =====================================================================
+    //  STEP 2: FEATURE EXTRACTION (Meyda)
+    // =====================================================================
+    function extractFeatures(stems) {
+        updateStatus('Extracting features...');
+        showProgress(95, 'Extracting MFCC + chroma features...');
+
+        // Configure Meyda
+        Meyda.bufferSize = FRAME_SIZE;
+        Meyda.sampleRate = SR;
+        Meyda.numberOfMFCCCoefficients = 13;
+
+        const allFrames = [];
+
+        for (const stemName of STEMS) {
+            const mono = stems[stemName].mono;
+            const numFrames = Math.floor((mono.length - FRAME_SIZE) / HOP_SIZE) + 1;
+
+            for (let i = 0; i < numFrames; i++) {
+                const start = i * HOP_SIZE;
+                const frame = mono.slice(start, start + FRAME_SIZE);
+
+                // Compute RMS manually (Meyda extract can be slow for large datasets)
+                let rmsVal = 0;
+                for (let j = 0; j < frame.length; j++) rmsVal += frame[j] * frame[j];
+                rmsVal = Math.sqrt(rmsVal / frame.length);
+
+                if (rmsVal < SILENCE_THRESHOLD) continue;
+
+                // Extract features with Meyda
+                const features = Meyda.extract(['mfcc', 'chroma', 'spectralCentroid', 'rms'], frame);
+                if (!features || !features.mfcc || !features.chroma) continue;
+
+                allFrames.push({
+                    stem: stemName,
+                    time: round4(start / SR),
+                    mfcc: features.mfcc,
+                    chroma: features.chroma,
+                    centroid: features.spectralCentroid || 0,
+                    rms: features.rms || rmsVal,
+                });
+            }
+        }
+
+        return allFrames;
+    }
+
+    function round4(v) { return Math.round(v * 10000) / 10000; }
+
+    // =====================================================================
+    //  STEP 3: HARMONIC ANALYSIS (simplified, no Essentia.js WASM for now)
+    //  Uses chroma-based template matching with proper templates
+    // =====================================================================
+
+    // Build chord templates (12 roots x chord types)
+    const CHORD_TEMPLATES = {};
+    for (let i = 0; i < 12; i++) {
+        for (const [type, intervals] of Object.entries(CHORD_INTERVALS)) {
+            const t = new Float32Array(12);
+            for (const iv of intervals) t[(i + iv) % 12] = 1.0;
+            CHORD_TEMPLATES[NOTE_NAMES[i] + type] = t;
+        }
+    }
+
+    function estimateKey(chroma12xN) {
+        // Krumhansl-Kessler profiles
+        const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+        const MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+        // Mean chroma
+        const mean = new Float32Array(12);
+        const n = chroma12xN[0].length;
+        for (let c = 0; c < 12; c++) {
+            let sum = 0;
+            for (let f = 0; f < n; f++) sum += chroma12xN[c][f];
+            mean[c] = sum / n;
+        }
+
+        let bestCorr = -Infinity, bestRoot = 0, bestMode = 'major';
+        for (let root = 0; root < 12; root++) {
+            const rotated = new Float32Array(12);
+            for (let i = 0; i < 12; i++) rotated[i] = mean[(i + root) % 12];
+
+            for (const [mode, profile] of [['major', MAJOR], ['minor', MINOR]]) {
+                const corr = pearsonCorrelation(rotated, profile);
+                if (corr > bestCorr) { bestCorr = corr; bestRoot = root; bestMode = mode; }
+            }
+        }
+
+        return { key_root: bestRoot, key_mode: bestMode, key_name: NOTE_NAMES[bestRoot] + ' ' + bestMode };
+    }
+
+    function pearsonCorrelation(a, b) {
+        const n = a.length;
+        let sumA = 0, sumB = 0, sumAB = 0, sumA2 = 0, sumB2 = 0;
+        for (let i = 0; i < n; i++) { sumA += a[i]; sumB += b[i]; sumAB += a[i]*b[i]; sumA2 += a[i]*a[i]; sumB2 += b[i]*b[i]; }
+        const num = n * sumAB - sumA * sumB;
+        const den = Math.sqrt((n*sumA2 - sumA*sumA) * (n*sumB2 - sumB*sumB));
+        return den === 0 ? 0 : num / den;
+    }
+
+    function detectChords(stems, duration) {
+        // Build chroma from other + bass + vocals (mono)
+        const other = stems.other.mono;
+        const bass = stems.bass.mono;
+        const vocals = stems.vocals.mono;
+        const len = Math.min(other.length, bass.length, vocals.length);
+        const harmony = new Float32Array(len);
+        for (let i = 0; i < len; i++) harmony[i] = other[i] + bass[i] + 0.5 * vocals[i];
+
+        // Ensure Meyda is configured
+        Meyda.bufferSize = FRAME_SIZE;
+        Meyda.sampleRate = SR;
+
+        // Frame-wise chroma via Meyda
+        const numFrames = Math.floor((harmony.length - FRAME_SIZE) / HOP_SIZE) + 1;
+        const chroma12xN = Array.from({length: 12}, () => new Float32Array(numFrames));
+
+        for (let f = 0; f < numFrames; f++) {
+            const start = f * HOP_SIZE;
+            const frame = harmony.slice(start, start + FRAME_SIZE);
+            const features = Meyda.extract(['chroma'], frame);
+            if (features && features.chroma) {
+                for (let c = 0; c < 12; c++) chroma12xN[c][f] = features.chroma[c];
+            }
+        }
+
+        // Key estimation
+        const keyInfo = estimateKey(chroma12xN);
+
+        // Template matching with sliding window
+        const templateNames = Object.keys(CHORD_TEMPLATES);
+        const templateVecs = templateNames.map(n => CHORD_TEMPLATES[n]);
+
+        const windowFrames = Math.max(1, Math.round(2.0 * SR / HOP_SIZE)); // 2-second window
+        const segments = [];
+        let currentChord = null;
+        let startFrame = 0;
+
+        for (let f = 0; f < numFrames; f++) {
+            // Average chroma in window
+            const wStart = Math.max(0, f - Math.floor(windowFrames / 2));
+            const wEnd = Math.min(numFrames, f + Math.ceil(windowFrames / 2));
+            const avg = new Float32Array(12);
+            for (let c = 0; c < 12; c++) {
+                let s = 0;
+                for (let w = wStart; w < wEnd; w++) s += chroma12xN[c][w];
+                avg[c] = s / (wEnd - wStart);
+            }
+
+            // Normalize
+            let norm = 0;
+            for (let c = 0; c < 12; c++) norm += avg[c] * avg[c];
+            norm = Math.sqrt(norm);
+            if (norm < 1e-6) continue;
+            for (let c = 0; c < 12; c++) avg[c] /= norm;
+
+            // Find best template
+            let bestSim = -1, bestIdx = 0;
+            for (let t = 0; t < templateVecs.length; t++) {
+                const tv = templateVecs[t];
+                let tNorm = 0;
+                for (let c = 0; c < 12; c++) tNorm += tv[c] * tv[c];
+                tNorm = Math.sqrt(tNorm);
+                let dot = 0;
+                for (let c = 0; c < 12; c++) dot += avg[c] * tv[c] / tNorm;
+                if (dot > bestSim) { bestSim = dot; bestIdx = t; }
+            }
+
+            const chord = templateNames[bestIdx];
+            if (chord !== currentChord) {
+                if (currentChord) {
+                    segments.push({
+                        chord: currentChord,
+                        start: round4(startFrame * HOP_SIZE / SR),
+                        end: round4(f * HOP_SIZE / SR),
+                        confidence: 0.8,
+                        dissonance: getChordDissonance(currentChord),
+                    });
+                }
+                currentChord = chord;
+                startFrame = f;
+            }
+        }
+        if (currentChord) {
+            segments.push({
+                chord: currentChord,
+                start: round4(startFrame * HOP_SIZE / SR),
+                end: round4(duration),
+                confidence: 0.8,
+                dissonance: getChordDissonance(currentChord),
+            });
+        }
+
+        // Post-processing: merge short segments
+        let merged = mergeShort(segments, 0.5);
+        merged = rejectStrays(merged);
+
+        // Add tension
+        for (const seg of merged) {
+            seg.tension = round4(computeTension(seg.chord, seg.dissonance, keyInfo.key_root));
+        }
+
+        return { chords: merged, key: keyInfo };
+    }
+
+    function getChordDissonance(name) {
+        if (name === 'N') return 0.5;
+        for (const suffix of Object.keys(CHORD_DISSONANCE).sort((a,b) => b.length - a.length)) {
+            if (name.endsWith(suffix)) return CHORD_DISSONANCE[suffix];
+        }
+        return 0.5;
+    }
+
+    function computeTension(chord, dissonance, keyRoot) {
+        if (chord === 'N') return 0.3;
+        const rootIdx = parseChordRoot(chord);
+        if (rootIdx === null) return 0.5;
+        const cofChord = CIRCLE_OF_FIFTHS_ORDER.indexOf(NOTE_NAMES[rootIdx]);
+        const cofKey = CIRCLE_OF_FIFTHS_ORDER.indexOf(NOTE_NAMES[keyRoot]);
+        let steps = Math.abs(cofChord - cofKey);
+        steps = Math.min(steps, 12 - steps);
+        const tonalDist = steps / 6.0;
+        return 0.5 * dissonance + 0.5 * tonalDist;
+    }
+
+    function parseChordRoot(name) {
+        if (!name || name === 'N') return null;
+        let root;
+        if (name.length > 1 && name[1] === '#') root = name.substring(0, 2);
+        else root = name.substring(0, 1);
+        const idx = NOTE_NAMES.indexOf(root);
+        return idx >= 0 ? idx : null;
+    }
+
+    function mergeShort(segments, minDur) {
+        const m = [...segments];
+        let changed = true;
+        while (changed) {
+            changed = false;
+            for (let i = 0; i < m.length; i++) {
+                if (m[i].end - m[i].start < minDur) {
+                    changed = true;
+                    const ld = i > 0 ? m[i-1].end - m[i-1].start : -1;
+                    const rd = i < m.length-1 ? m[i+1].end - m[i+1].start : -1;
+                    if (ld >= rd && ld >= 0) { m[i-1].end = m[i].end; m.splice(i, 1); }
+                    else if (rd >= 0) { m[i+1].start = m[i].start; m.splice(i, 1); }
+                    break;
+                }
+            }
+        }
+        return m;
+    }
+
+    function rejectStrays(segments) {
+        const r = [...segments];
+        let changed = true;
+        while (changed) {
+            changed = false;
+            for (let i = 1; i < r.length - 1; i++) {
+                const dur = r[i].end - r[i].start;
+                if (r[i-1].chord === r[i+1].chord && r[i].chord !== r[i-1].chord && dur < 1.0) {
+                    r[i-1].end = r[i+1].end;
+                    r.splice(i, 2);
+                    changed = true;
+                    break;
+                }
+                if (r[i].chord !== r[i-1].chord && r[i].chord !== r[i+1].chord && dur < 0.8) {
+                    const pd = r[i-1].end - r[i-1].start;
+                    const nd = r[i+1].end - r[i+1].start;
+                    if (pd >= nd) r[i-1].end = r[i].end;
+                    else r[i+1].start = r[i].start;
+                    r.splice(i, 1);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return r;
+    }
+
+    // =====================================================================
+    //  STEP 4: UMAP EMBEDDING
+    // =====================================================================
+    function runUMAP(frames) {
+        updateStatus('Running UMAP (3D embedding)...');
+        showProgress(97, 'UMAP dimensionality reduction...');
+
+        // Build feature matrix: 13 MFCCs + 12 chroma = 25D
+        const data = frames.map(f => [...f.mfcc.slice(0, 13), ...f.chroma]);
+
+        const umap = new UMAP.UMAP({ nComponents: 3, nNeighbors: 15, minDist: 0.1, nEpochs: 200 });
+        const embedding = umap.fit(data);
+
+        // Normalize to [-20, 20] range
+        for (let d = 0; d < 3; d++) {
+            let lo = Infinity, hi = -Infinity;
+            for (const pt of embedding) { lo = Math.min(lo, pt[d]); hi = Math.max(hi, pt[d]); }
+            const rng = hi - lo || 1;
+            for (const pt of embedding) pt[d] = ((pt[d] - lo) / rng - 0.5) * 40;
+        }
+
+        // Attach positions to frames
+        for (let i = 0; i < frames.length; i++) {
+            frames[i].pos = [round4(embedding[i][0]), round4(embedding[i][1]), round4(embedding[i][2])];
+        }
+
+        return frames;
+    }
+
+    // =====================================================================
+    //  MAIN PIPELINE
+    // =====================================================================
+    document.getElementById('fileInput').addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        originalFile = file;
+
+        try {
+            // Step 1: Demucs separation
+            updateStatus('Starting source separation...');
+            const stems = await separateStems(file);
+
+            // Step 2: Feature extraction
+            const duration = stems.drums.mono.length / SR;
+            const frames = extractFeatures(stems);
+            updateStatus(`Extracted ${frames.length} frames`);
+
+            // Step 3: Harmonic analysis
+            showProgress(96, 'Analyzing harmony...');
+            const { chords, key } = detectChords(stems, duration);
+
+            // Step 4: UMAP
+            const framedWithPos = runUMAP(frames);
+
+            // Normalize centroid and RMS
+            let cMin = Infinity, cMax = -Infinity, rMax = 0;
+            for (const f of framedWithPos) {
+                cMin = Math.min(cMin, f.centroid);
+                cMax = Math.max(cMax, f.centroid);
+                rMax = Math.max(rMax, f.rms);
+            }
+            const cRange = cMax - cMin || 1;
+            for (const f of framedWithPos) {
+                f.centroid = (f.centroid - cMin) / cRange;
+                f.rms = f.rms / (rMax || 1);
+            }
+
+            // Sort by time
+            framedWithPos.sort((a, b) => a.time - b.time);
+
+            // Build vizData
+            vizData = {
+                duration: round4(duration),
+                sampleRate: SR,
+                stems: STEMS,
+                frames: framedWithPos,
+                chords: chords,
+                key: key,
+            };
+
+            // Create audio source for playback (full mix from stems)
+            const mixBuf = audioCtx.createBuffer(2, stems.drums.left.length, SR);
+            const mixL = mixBuf.getChannelData(0);
+            const mixR = mixBuf.getChannelData(1);
+            for (const sn of STEMS) {
+                const s = stems[sn];
+                for (let i = 0; i < mixL.length; i++) { mixL[i] += s.left[i]; mixR[i] += s.right[i]; }
+            }
+            stemAudioBuffers['_mix'] = mixBuf;
+
+            showProgress(100, 'Done!');
+            setTimeout(() => {
+                hideProgress();
+                updateStatus('Ready! Press PLAY');
+                createVisualization();
+            }, 500);
+
+        } catch (err) {
+            console.error(err);
+            updateStatus('Error: ' + err.message);
+            hideProgress();
+        }
+    });
+
+    // =====================================================================
+    //  AUDIO PLAYBACK
+    // =====================================================================
+    function getCurrentTime() {
+        if (!audioCtx) return 0;
+        if (isPlaying) return audioCtx.currentTime - playStartTime + pauseOffset;
+        return pauseOffset;
+    }
+
+    function playAudio(offset) {
+        if (!audioCtx || !stemAudioBuffers['_mix']) return;
+        stopAudio();
+        sourceNode = audioCtx.createBufferSource();
+        sourceNode.buffer = stemAudioBuffers['_mix'];
+        sourceNode.connect(audioCtx.destination);
+        sourceNode.start(0, offset);
+        playStartTime = audioCtx.currentTime;
+        pauseOffset = offset;
+        isPlaying = true;
+    }
+
+    function stopAudio() {
+        if (sourceNode) { try { sourceNode.stop(); } catch(e) {} sourceNode = null; }
+        isPlaying = false;
+    }
+
+    playBtn.addEventListener('click', () => {
+        if (!vizData) return;
+        if (isPlaying) { pauseOffset = getCurrentTime(); stopAudio(); }
+        else playAudio(pauseOffset);
+    });
+
+    resetBtn.addEventListener('click', () => {
+        if (!vizData) return;
+        stopAudio();
+        pauseOffset = 0;
+        playAudio(0);
+    });
+
+    scrubber.addEventListener('input', () => {
+        if (!vizData) return;
+        const t = (scrubber.value / 1000) * vizData.duration;
+        pauseOffset = t;
+        if (isPlaying) playAudio(t);
+    });
+
+    // =====================================================================
+    //  THREE.JS VISUALIZATION
+    // =====================================================================
+    let scene, camera, renderer, controls;
+    let stemLines = {}, stemMeshes = {};
+    let poppingSpheres = [];
+
+    function initThree() {
+        scene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 500);
+        camera.position.set(30, 25, 30);
+
+        renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 0.5;
+    }
+
+    function createVisualization() {
+        if (!vizData) return;
+        const frames = vizData.frames;
+
+        // Clear previous
+        while (scene.children.length) scene.remove(scene.children[0]);
+
+        // Points per stem
+        for (const stem of STEMS) {
+            const stemFrames = frames.filter(f => f.stem === stem);
+            if (stemFrames.length === 0) continue;
+
+            const geo = new THREE.BufferGeometry();
+            const positions = new Float32Array(stemFrames.length * 3);
+            const colors = new Float32Array(stemFrames.length * 3);
+            const sizes = new Float32Array(stemFrames.length);
+            const col = STEM_COLORS[stem];
+
+            for (let i = 0; i < stemFrames.length; i++) {
+                const f = stemFrames[i];
+                positions[i*3] = f.pos[0]; positions[i*3+1] = f.pos[1]; positions[i*3+2] = f.pos[2];
+                colors[i*3] = col.r; colors[i*3+1] = col.g; colors[i*3+2] = col.b;
+                sizes[i] = 0.3 + f.rms * 2.0;
+            }
+
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            const mat = new THREE.PointsMaterial({ size: 0.5, vertexColors: true, transparent: true, opacity: 0.6 });
+            const points = new THREE.Points(geo, mat);
+            scene.add(points);
+            stemMeshes[stem] = points;
+
+            // Line connecting temporal frames
+            const lineGeo = new THREE.BufferGeometry();
+            lineGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            const lineMat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.15 });
+            const line = new THREE.Line(lineGeo, lineMat);
+            scene.add(line);
+            stemLines[stem] = line;
+        }
+
+        // Show panels
+        document.getElementById('timeline').style.display = 'block';
+        document.getElementById('cof-panel').style.display = 'block';
+        document.getElementById('tonnetz-panel').style.display = 'block';
+        document.getElementById('legend').style.display = 'block';
+        document.getElementById('time-total').textContent = formatTime(vizData.duration);
+
+        playBtn.classList.add('active');
+        resetBtn.classList.add('active');
+
+        // Render harmonic panels
+        renderTensionContour();
+        renderTonnetzPanel();
+        updateChordDisplay(0);
+        updateCoFGlyph(0);
+        updateTonnetzChord(0);
+    }
+
+    // =====================================================================
+    //  HARMONIC DISPLAY FUNCTIONS
+    // =====================================================================
+    function lookupChord(time) {
+        if (!vizData || !vizData.chords) return null;
+        for (const seg of vizData.chords) {
+            if (time >= seg.start && time < seg.end) return seg;
+        }
+        return vizData.chords[vizData.chords.length - 1] || null;
+    }
+
+    function parseChordName(name) {
+        if (!name || name === 'N') return null;
+        let root, type;
+        if (name.length > 1 && name[1] === '#') { root = name.substring(0, 2); type = name.substring(2); }
+        else { root = name.substring(0, 1); type = name.substring(1); }
+        if (!type) type = 'maj';
+        const rootIdx = NOTE_NAMES.indexOf(root);
+        if (rootIdx < 0) return null;
+        const intervals = CHORD_INTERVALS[type] || CHORD_INTERVALS['maj'];
+        const pitchClasses = intervals.map(iv => (rootIdx + iv) % 12);
+        return { root, rootIdx, type, intervals, pitchClasses };
+    }
+
+    function updateChordDisplay(time) {
+        const seg = lookupChord(time);
+        document.getElementById('chord-display').textContent = seg ? seg.chord : '—';
+        document.getElementById('key-display').textContent = vizData ? vizData.key.key_name : '';
+    }
+
+    // --- CoF Glyph ---
+    function updateCoFGlyph(time) {
+        const canvas = document.getElementById('cof-glyph');
+        const ctx = canvas.getContext('2d');
+        const dpr = window.devicePixelRatio || 1;
+        const w = 120, h = 120;
+        canvas.width = w * dpr; canvas.height = h * dpr;
+        canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        const cx = w/2, cy = h/2, r = 45;
+        ctx.strokeStyle = '#333'; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.stroke();
+
+        for (let i = 0; i < 12; i++) {
+            const angle = -Math.PI/2 + (i * Math.PI * 2 / 12);
+            const nx = cx + r * Math.cos(angle);
+            const ny = cy + r * Math.sin(angle);
+            ctx.font = '8px Courier New'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillStyle = '#666'; ctx.fillText(CIRCLE_OF_FIFTHS_ORDER[i], nx, ny);
+        }
+
+        const seg = lookupChord(time);
+        if (seg) {
+            const parsed = parseChordName(seg.chord);
+            if (parsed) {
+                const cofIdx = CIRCLE_OF_FIFTHS_ORDER.indexOf(NOTE_NAMES[parsed.rootIdx]);
+                if (cofIdx >= 0) {
+                    const angle = -Math.PI/2 + (cofIdx * Math.PI * 2 / 12);
+                    const nx = cx + r * Math.cos(angle);
+                    const ny = cy + r * Math.sin(angle);
+                    ctx.beginPath(); ctx.arc(nx, ny, 10, 0, Math.PI*2);
+                    ctx.fillStyle = 'rgba(0,255,255,0.3)'; ctx.fill();
+                    ctx.strokeStyle = '#0ff'; ctx.lineWidth = 2; ctx.stroke();
+                    ctx.font = 'bold 9px Courier New'; ctx.fillStyle = '#fff';
+                    ctx.fillText(CIRCLE_OF_FIFTHS_ORDER[cofIdx], nx, ny);
+                }
+            }
+        }
+        document.getElementById('cof-chord-label').textContent = seg ? seg.chord : '';
+    }
+
+    // --- Tension Contour ---
+    let tensionCache = null;
+    function renderTensionContour() {
+        const canvas = document.getElementById('tension-contour');
+        if (!vizData || !vizData.chords || vizData.chords.length === 0) return;
+        const ctx = canvas.getContext('2d');
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.parentElement.getBoundingClientRect();
+        const w = rect.width, h = 34;
+        canvas.width = w * dpr; canvas.height = h * dpr;
+        canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+        ctx.scale(dpr, dpr);
+
+        ctx.fillStyle = '#111'; ctx.fillRect(0, 0, w, h);
+        const dur = vizData.duration;
+        for (const seg of vizData.chords) {
+            const x1 = (seg.start / dur) * w;
+            const x2 = (seg.end / dur) * w;
+            const t = seg.tension || 0;
+            ctx.fillStyle = tensionColor(t);
+            ctx.fillRect(x1, 0, x2 - x1, h);
+        }
+        tensionCache = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    }
+
+    function tensionColor(t) {
+        let r, g, b;
+        if (t <= 0.5) { const s = t/0.5; r = Math.round(s*255); g = Math.round(206+(215-206)*s); b = Math.round(209-209*s); }
+        else { const s = (t-0.5)/0.5; r = 255; g = Math.round(215-(215-68)*s); b = Math.round(68*s); }
+        return `rgb(${r},${g},${b})`;
+    }
+
+    // Click tension contour to seek
+    document.getElementById('tension-contour').addEventListener('click', (e) => {
+        if (!vizData) return;
+        const rect = e.target.getBoundingClientRect();
+        const t = ((e.clientX - rect.left) / rect.width) * vizData.duration;
+        pauseOffset = t;
+        if (isPlaying) playAudio(t);
+    });
+
+    // --- Tonnetz Grid ---
+    const TONNETZ_W = 200, TONNETZ_H = 160;
+    let tonnetzCache = null, tonnetzNodes = [], tonnetzPCPos = {};
+
+    function renderTonnetzPanel() {
+        const canvas = document.getElementById('tonnetz-canvas');
+        if (!vizData) return;
+        const ctx = canvas.getContext('2d');
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = TONNETZ_W * dpr; canvas.height = TONNETZ_H * dpr;
+        canvas.style.width = TONNETZ_W + 'px'; canvas.style.height = TONNETZ_H + 'px';
+        ctx.scale(dpr, dpr);
+
+        ctx.fillStyle = '#1a1a22'; ctx.fillRect(0, 0, TONNETZ_W, TONNETZ_H);
+        const keyRoot = vizData.key ? vizData.key.key_root : 0;
+        const cellW = 28, rowH = 20, nRows = 7, bigR = 8;
+        const startPC0 = ((keyRoot + 10) % 12 + 12) % 12;
+        const centerX = TONNETZ_W/2, centerY = TONNETZ_H/2;
+        const offsetX = centerX, offsetY = centerY - 3 * rowH;
+        const colMin = Math.floor(-centerX / cellW) - 2;
+        const colMax = Math.ceil(centerX / cellW) + 2;
+
+        tonnetzNodes = []; tonnetzPCPos = {};
+        for (let p = 0; p < 12; p++) tonnetzPCPos[p] = [];
+        const nodeMap = {};
+
+        for (let row = 0; row < nRows; row++) {
+            for (let col = colMin; col <= colMax; col++) {
+                const isOdd = row % 2 === 1;
+                const sx = offsetX + (col + (isOdd ? 0.5 : 0)) * cellW;
+                const sy = offsetY + row * rowH;
+                if (sx < -cellW || sx > TONNETZ_W + cellW) continue;
+                const pc = (((startPC0 - Math.floor(row/2)*7 - (row%2)*3 + col) % 12) + 12) % 12;
+                const node = { col, row, pc, sx, sy };
+                tonnetzNodes.push(node);
+                tonnetzPCPos[pc].push({ sx, sy });
+                nodeMap[`${col},${row}`] = node;
+            }
+        }
+
+        // Draw connecting lines
+        ctx.strokeStyle = 'rgba(255,255,255,0.1)'; ctx.lineWidth = 0.8;
+        for (const n of tonnetzNodes) {
+            const isOdd = n.row % 2 === 1;
+            const hr = nodeMap[`${n.col+1},${n.row}`];
+            if (hr) { ctx.beginPath(); ctx.moveTo(n.sx, n.sy); ctx.lineTo(hr.sx, hr.sy); ctx.stroke(); }
+            if (n.row < nRows-1) {
+                const dr = nodeMap[`${n.col + (isOdd?1:0)},${n.row+1}`];
+                if (dr) { ctx.beginPath(); ctx.moveTo(n.sx, n.sy); ctx.lineTo(dr.sx, dr.sy); ctx.stroke(); }
+                const dl = nodeMap[`${n.col + (isOdd?0:-1)},${n.row+1}`];
+                if (dl) { ctx.beginPath(); ctx.moveTo(n.sx, n.sy); ctx.lineTo(dl.sx, dl.sy); ctx.stroke(); }
+            }
+        }
+
+        // Draw note circles
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        for (const n of tonnetzNodes) {
+            ctx.beginPath(); ctx.arc(n.sx, n.sy, bigR, 0, Math.PI*2);
+            ctx.fillStyle = '#1a1a22'; ctx.fill();
+            ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1; ctx.stroke();
+            ctx.font = '7px Courier New'; ctx.fillStyle = 'rgba(255,255,255,0.3)';
+            ctx.fillText(NOTE_NAMES[n.pc], n.sx, n.sy);
+        }
+        tonnetzCache = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    }
+
+    function updateTonnetzChord(time) {
+        const canvas = document.getElementById('tonnetz-canvas');
+        if (!tonnetzCache || !vizData) return;
+        const ctx = canvas.getContext('2d');
+        const dpr = window.devicePixelRatio || 1;
+        ctx.putImageData(tonnetzCache, 0, 0);
+
+        const seg = lookupChord(time);
+        if (!seg) return;
+        const parsed = parseChordName(seg.chord);
+        if (!parsed) return;
+
+        ctx.save(); ctx.setTransform(1,0,0,1,0,0); ctx.scale(dpr, dpr);
+        const rootPC = parsed.rootIdx;
+        const chordPCs = parsed.pitchClasses;
+        const triadPCs = chordPCs.slice(0, 3);
+        const extPCs = chordPCs.slice(3);
+        const bigR = 8;
+        const cx = TONNETZ_W/2, cy = TONNETZ_H/2;
+
+        // Find root nearest center
+        let bestRoot = null, bestDist = Infinity;
+        for (const p of (tonnetzPCPos[rootPC] || [])) {
+            const d = Math.hypot(p.sx-cx, p.sy-cy);
+            if (d < bestDist) { bestDist = d; bestRoot = p; }
+        }
+        if (!bestRoot) { ctx.restore(); return; }
+
+        // Build triad
+        const triad = [{ sx: bestRoot.sx, sy: bestRoot.sy, pc: rootPC, isRoot: true }];
+        for (const pc of triadPCs) {
+            if (pc === rootPC) continue;
+            let nearest = null, nearDist = Infinity;
+            for (const p of (tonnetzPCPos[pc] || [])) {
+                const d = Math.hypot(p.sx-bestRoot.sx, p.sy-bestRoot.sy);
+                if (d < nearDist) { nearDist = d; nearest = p; }
+            }
+            if (nearest) triad.push({ sx: nearest.sx, sy: nearest.sy, pc, isRoot: false });
+        }
+        if (triad.length < 2) { ctx.restore(); return; }
+
+        // Extensions
+        const extensions = [];
+        for (const pc of extPCs) {
+            let nearest = null, nearDist = Infinity, anchor = null;
+            for (const p of (tonnetzPCPos[pc] || [])) {
+                for (const tn of triad) {
+                    const d = Math.hypot(p.sx-tn.sx, p.sy-tn.sy);
+                    if (d < nearDist) { nearDist = d; nearest = p; anchor = tn; }
+                }
+            }
+            if (nearest) extensions.push({ sx: nearest.sx, sy: nearest.sy, pc, isRoot: false, ax: anchor.sx, ay: anchor.sy });
+        }
+
+        // Draw triad triangle
+        if (triad.length >= 3) {
+            const tCX = triad.reduce((s,p)=>s+p.sx,0)/3;
+            const tCY = triad.reduce((s,p)=>s+p.sy,0)/3;
+            const sorted = [...triad].sort((a,b) => Math.atan2(a.sy-tCY,a.sx-tCX) - Math.atan2(b.sy-tCY,b.sx-tCX));
+            ctx.beginPath(); ctx.moveTo(sorted[0].sx, sorted[0].sy);
+            ctx.lineTo(sorted[1].sx, sorted[1].sy); ctx.lineTo(sorted[2].sx, sorted[2].sy); ctx.closePath();
+            ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fill();
+            ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 1.5; ctx.stroke();
+        } else {
+            ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.moveTo(triad[0].sx, triad[0].sy); ctx.lineTo(triad[1].sx, triad[1].sy); ctx.stroke();
+        }
+
+        // Extension lines
+        for (const ext of extensions) {
+            ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.moveTo(ext.ax, ext.ay); ctx.lineTo(ext.sx, ext.sy); ctx.stroke();
+        }
+
+        // Draw nodes
+        for (const p of [...triad, ...extensions]) {
+            ctx.beginPath(); ctx.arc(p.sx, p.sy, bigR, 0, Math.PI*2);
+            ctx.fillStyle = '#fff'; ctx.fill();
+            ctx.font = 'bold 8px Courier New'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillStyle = '#1a1a22'; ctx.fillText(NOTE_NAMES[p.pc], p.sx, p.sy);
+            if (p.isRoot) {
+                ctx.beginPath(); ctx.arc(p.sx, p.sy, bigR+3, 0, Math.PI*2);
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2; ctx.stroke();
+            }
+        }
+        ctx.restore();
+    }
+
+    // =====================================================================
+    //  ANIMATION LOOP
+    // =====================================================================
+    function animate() {
+        requestAnimationFrame(animate);
+        controls.update();
+        renderer.render(scene, camera);
+
+        if (!vizData) return;
+        const ct = getCurrentTime();
+        if (ct > vizData.duration && isPlaying) { stopAudio(); pauseOffset = 0; }
+
+        // Update timeline
+        scrubber.value = Math.round((ct / vizData.duration) * 1000);
+        document.getElementById('time-current').textContent = formatTime(ct);
+
+        // Update harmonic panels
+        updateChordDisplay(ct);
+        updateCoFGlyph(ct);
+        updateTonnetzChord(ct);
+    }
+
+    // =====================================================================
+    //  INIT
+    // =====================================================================
+    window.addEventListener('resize', () => {
+        if (!camera) return;
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        if (vizData) { renderTensionContour(); renderTonnetzPanel(); }
+    });
+
+    initThree();
+    animate();
+    </script>
+</body>
+</html>
