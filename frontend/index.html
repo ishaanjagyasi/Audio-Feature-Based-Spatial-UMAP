@@ -342,22 +342,7 @@
         // Frame-wise HPCP via Essentia (12-bin for chords, 36-bin for key)
         const numFrames = Math.floor((harmony.length - FRAME_SIZE) / HOP_SIZE) + 1;
         const hpcpFrames = [];  // array of Float32Array(12) per frame, C-based
-        const meanHPCP = new Float32Array(36);
-
-        // Test first frame to find which call fails
-        {
-            const testFrame = harmony.slice(0, FRAME_SIZE);
-            const testVec = essentia.arrayToVector(testFrame);
-            try { console.log('Testing Windowing...'); essentia.Windowing(testVec); console.log('Windowing OK'); } catch(e) { console.error('Windowing failed:', e.message); }
-            try {
-                const w = essentia.Windowing(testVec);
-                console.log('Testing Spectrum...'); essentia.Spectrum(w.frame); console.log('Spectrum OK');
-                const sp = essentia.Spectrum(w.frame);
-                console.log('Testing SpectralPeaks...'); essentia.SpectralPeaks(sp.spectrum); console.log('SpectralPeaks OK');
-                const pk = essentia.SpectralPeaks(sp.spectrum);
-                console.log('Testing HPCP...'); essentia.HPCP(pk.frequencies, pk.magnitudes); console.log('HPCP OK');
-            } catch(e) { console.error('Pipeline test failed:', e.message); }
-        }
+        const meanHPCP = new Float32Array(12);
 
         for (let f = 0; f < numFrames; f++) {
             const start = f * HOP_SIZE;
@@ -377,15 +362,13 @@
             for (let i = 0; i < 12; i++) rotated[i] = arr12[((i + 3) % 12)];
             hpcpFrames.push(rotated);
 
-            // 36-bin HPCP for key estimation (accumulate mean)
-            const hpcp36 = essentia.HPCP(peaks.frequencies, peaks.magnitudes,
-                true, 500, 4, 5000, false, 40, false, 'unitMax', 440, SR, 36, 'squaredCosine', 1);
-            const arr36 = essentia.vectorToArray(hpcp36.hpcp);
-            for (let i = 0; i < 36; i++) meanHPCP[i] += arr36[i];
+            // Accumulate 12-bin HPCP for key estimation too
+            for (let i = 0; i < 12; i++) meanHPCP[i] += arr12[i];
         }
-        for (let i = 0; i < 36; i++) meanHPCP[i] /= numFrames;
+        for (let i = 0; i < 12; i++) meanHPCP[i] /= numFrames;
         const vecMean = essentia.arrayToVector(meanHPCP);
-        const keyResult = essentia.Key(vecMean, 4, 36, 'bgate', 0.6, true, true, true);
+        // Key with defaults (12-bin, uses 'bgate' profile by default)
+        const keyResult = essentia.Key(vecMean);
         const keyRootName = essentiaNoteName(keyResult.key);
         const keyMode = keyResult.scale;
         const keyRoot = NOTE_NAMES.indexOf(keyRootName);
