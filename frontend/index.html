@@ -1085,7 +1085,7 @@
 
         if (!vizData) { renderer.render(scene, camera); return; }
         const ct = getCurrentTime();
-        if (ct > vizData.duration && isPlaying) { stopAudio(); pauseOffset = 0; }
+        if (ct > vizData.duration && isPlaying) { stopAudio(); pauseOffset = vizData.duration; }
 
         // Progressive reveal: show points up to current time
         for (const stem of STEMS) {
