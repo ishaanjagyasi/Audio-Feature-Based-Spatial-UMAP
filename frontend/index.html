@@ -8,6 +8,8 @@
     <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/meyda@5.6.3/dist/web/meyda.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/umap-js@1.4.0/lib/umap-js.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/essentia.js@0.1.3/dist/essentia-wasm.web.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/essentia.js@0.1.3/dist/essentia.js-core.umd.js"></script>
     <style>
         body { margin: 0; overflow: hidden; background: #000; font-family: 'Courier New', monospace; color: #fff; }
         #canvas-container { position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
@@ -156,6 +158,7 @@
     // =====================================================================
     //  STATE
     // =====================================================================
+    let essentia = null;  // Essentia.js instance
     let vizData = null;  // { duration, stems, frames, chords, key }
     let stemAudioBuffers = {};  // stem name → AudioBuffer
     let originalFile = null;
@@ -314,59 +317,21 @@
     function round4(v) { return Math.round(v * 10000) / 10000; }
 
     // =====================================================================
-    //  STEP 3: HARMONIC ANALYSIS (simplified, no Essentia.js WASM for now)
-    //  Uses chroma-based template matching with proper templates
+    //  STEP 3: HARMONIC ANALYSIS (Essentia.js WASM)
+    //  Uses Essentia HPCP + ChordsDetection + Key algorithms
     // =====================================================================
 
-    // Build chord templates (12 roots x chord types)
-    const CHORD_TEMPLATES = {};
-    for (let i = 0; i < 12; i++) {
-        for (const [type, intervals] of Object.entries(CHORD_INTERVALS)) {
-            const t = new Float32Array(12);
-            for (const iv of intervals) t[(i + iv) % 12] = 1.0;
-            CHORD_TEMPLATES[NOTE_NAMES[i] + type] = t;
-        }
-    }
+    // Flat-to-sharp mapping for Essentia output
+    const FLAT_TO_SHARP = { 'Bb': 'A#', 'Eb': 'D#', 'Ab': 'G#', 'Db': 'C#', 'Gb': 'F#' };
 
-    function estimateKey(chroma12xN) {
-        // Krumhansl-Kessler profiles
-        const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-        const MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
-
-        // Mean chroma
-        const mean = new Float32Array(12);
-        const n = chroma12xN[0].length;
-        for (let c = 0; c < 12; c++) {
-            let sum = 0;
-            for (let f = 0; f < n; f++) sum += chroma12xN[c][f];
-            mean[c] = sum / n;
-        }
-
-        let bestCorr = -Infinity, bestRoot = 0, bestMode = 'major';
-        for (let root = 0; root < 12; root++) {
-            const rotated = new Float32Array(12);
-            for (let i = 0; i < 12; i++) rotated[i] = mean[(i + root) % 12];
-
-            for (const [mode, profile] of [['major', MAJOR], ['minor', MINOR]]) {
-                const corr = pearsonCorrelation(rotated, profile);
-                if (corr > bestCorr) { bestCorr = corr; bestRoot = root; bestMode = mode; }
-            }
-        }
-
-        return { key_root: bestRoot, key_mode: bestMode, key_name: NOTE_NAMES[bestRoot] + ' ' + bestMode };
-    }
-
-    function pearsonCorrelation(a, b) {
-        const n = a.length;
-        let sumA = 0, sumB = 0, sumAB = 0, sumA2 = 0, sumB2 = 0;
-        for (let i = 0; i < n; i++) { sumA += a[i]; sumB += b[i]; sumAB += a[i]*b[i]; sumA2 += a[i]*a[i]; sumB2 += b[i]*b[i]; }
-        const num = n * sumAB - sumA * sumB;
-        const den = Math.sqrt((n*sumA2 - sumA*sumA) * (n*sumB2 - sumB*sumB));
-        return den === 0 ? 0 : num / den;
+    function essentiaNoteName(name) {
+        return FLAT_TO_SHARP[name] || name;
     }
 
     function detectChords(stems, duration) {
-        // Build chroma from other + bass + vocals (mono)
+        if (!essentia) throw new Error('Essentia not initialized');
+
+        // Build harmony signal: other + bass + 0.5*vocals
         const other = stems.other.mono;
         const bass = stems.bass.mono;
         const vocals = stems.vocals.mono;
@@ -374,91 +339,134 @@
         const harmony = new Float32Array(len);
         for (let i = 0; i < len; i++) harmony[i] = other[i] + bass[i] + 0.5 * vocals[i];
 
-        // Ensure Meyda is configured
-        Meyda.bufferSize = FRAME_SIZE;
-        Meyda.sampleRate = SR;
-
-        // Frame-wise chroma via Meyda
+        // Frame-wise HPCP via Essentia (12-bin for chords, 36-bin for key)
         const numFrames = Math.floor((harmony.length - FRAME_SIZE) / HOP_SIZE) + 1;
-        const chroma12xN = Array.from({length: 12}, () => new Float32Array(numFrames));
+        const hpcpFrames = [];  // array of Float32Array(12) per frame, C-based
+        const meanHPCP = new Float32Array(36);
+
+        // Test first frame to find which call fails
+        {
+            const testFrame = harmony.slice(0, FRAME_SIZE);
+            const testVec = essentia.arrayToVector(testFrame);
+            try { console.log('Testing Windowing...'); essentia.Windowing(testVec); console.log('Windowing OK'); } catch(e) { console.error('Windowing failed:', e.message); }
+            try {
+                const w = essentia.Windowing(testVec);
+                console.log('Testing Spectrum...'); essentia.Spectrum(w.frame); console.log('Spectrum OK');
+                const sp = essentia.Spectrum(w.frame);
+                console.log('Testing SpectralPeaks...'); essentia.SpectralPeaks(sp.spectrum); console.log('SpectralPeaks OK');
+                const pk = essentia.SpectralPeaks(sp.spectrum);
+                console.log('Testing HPCP...'); essentia.HPCP(pk.frequencies, pk.magnitudes); console.log('HPCP OK');
+            } catch(e) { console.error('Pipeline test failed:', e.message); }
+        }
 
         for (let f = 0; f < numFrames; f++) {
             const start = f * HOP_SIZE;
             const frame = harmony.slice(start, start + FRAME_SIZE);
-            const features = Meyda.extract(['chroma'], frame);
-            if (features && features.chroma) {
-                for (let c = 0; c < 12; c++) chroma12xN[c][f] = features.chroma[c];
-            }
+            const vecFrame = essentia.arrayToVector(frame);
+
+            // Windowing → Spectrum → SpectralPeaks (use defaults first, then override only what's needed)
+            const windowed = essentia.Windowing(vecFrame);
+            const spectrum = essentia.Spectrum(windowed.frame);
+            const peaks = essentia.SpectralPeaks(spectrum.spectrum);
+
+            // 12-bin HPCP for chord detection
+            const hpcp12 = essentia.HPCP(peaks.frequencies, peaks.magnitudes);
+            // HPCP is A-based (index 0 = A), rotate to C-based: shift by -3
+            const arr12 = essentia.vectorToArray(hpcp12.hpcp);
+            const rotated = new Float32Array(12);
+            for (let i = 0; i < 12; i++) rotated[i] = arr12[((i + 3) % 12)];
+            hpcpFrames.push(rotated);
+
+            // 36-bin HPCP for key estimation (accumulate mean)
+            const hpcp36 = essentia.HPCP(peaks.frequencies, peaks.magnitudes,
+                true, 500, 4, 5000, false, 40, false, 'unitMax', 440, SR, 36, 'squaredCosine', 1);
+            const arr36 = essentia.vectorToArray(hpcp36.hpcp);
+            for (let i = 0; i < 36; i++) meanHPCP[i] += arr36[i];
+        }
+        for (let i = 0; i < 36; i++) meanHPCP[i] /= numFrames;
+        const vecMean = essentia.arrayToVector(meanHPCP);
+        const keyResult = essentia.Key(vecMean, 4, 36, 'bgate', 0.6, true, true, true);
+        const keyRootName = essentiaNoteName(keyResult.key);
+        const keyMode = keyResult.scale;
+        const keyRoot = NOTE_NAMES.indexOf(keyRootName);
+        const keyInfo = { key_root: keyRoot >= 0 ? keyRoot : 0, key_mode: keyMode, key_name: keyRootName + ' ' + keyMode };
+
+        // ChordsDetection: needs VectorVectorFloat of HPCP frames (A-based)
+        // Undo C rotation: shift back by +3
+        const pcp2d = [];
+        for (let f = 0; f < hpcpFrames.length; f++) {
+            const aBasedArr = new Float32Array(12);
+            for (let i = 0; i < 12; i++) aBasedArr[i] = hpcpFrames[f][((i + 9) % 12)];  // +9 = -3 mod 12 to undo
+            pcp2d.push(essentia.arrayToVector(aBasedArr));
         }
 
-        // Key estimation
-        const keyInfo = estimateKey(chroma12xN);
+        // Build VectorVectorFloat
+        const vecvec = new essentia.module.VectorVectorFloat();
+        for (const row of pcp2d) vecvec.push_back(row);
 
-        // Template matching with sliding window
-        const templateNames = Object.keys(CHORD_TEMPLATES);
-        const templateVecs = templateNames.map(n => CHORD_TEMPLATES[n]);
+        const chordsResult = essentia.ChordsDetection(vecvec, HOP_SIZE, SR, 2.0);
+        // chords is VectorString — use .get()/.size(), not vectorToArray
+        const chordNames = [];
+        for (let i = 0; i < chordsResult.chords.size(); i++) chordNames.push(chordsResult.chords.get(i));
+        const chordStrengths = essentia.vectorToArray(chordsResult.strength);
 
-        const windowFrames = Math.max(1, Math.round(2.0 * SR / HOP_SIZE)); // 2-second window
+        // Convert Essentia output to segments
         const segments = [];
         let currentChord = null;
-        let startFrame = 0;
+        let currentStart = 0;
+        let currentStrength = 0;
+        const frameDur = HOP_SIZE / SR;
 
-        for (let f = 0; f < numFrames; f++) {
-            // Average chroma in window
-            const wStart = Math.max(0, f - Math.floor(windowFrames / 2));
-            const wEnd = Math.min(numFrames, f + Math.ceil(windowFrames / 2));
-            const avg = new Float32Array(12);
-            for (let c = 0; c < 12; c++) {
-                let s = 0;
-                for (let w = wStart; w < wEnd; w++) s += chroma12xN[c][w];
-                avg[c] = s / (wEnd - wStart);
+        for (let f = 0; f < chordNames.length; f++) {
+            let name = chordNames[f];
+            // Convert Essentia format: "C" → "Cmaj", "Cm" → "Cmin", handle flats
+            if (name === 'N' || name === '') {
+                name = 'N';
+            } else {
+                let root, suffix;
+                if (name.length >= 2 && name[1] === 'b') {
+                    root = essentiaNoteName(name.substring(0, 2));
+                    suffix = name.substring(2);
+                } else if (name.length >= 2 && name[1] === '#') {
+                    root = name.substring(0, 2);
+                    suffix = name.substring(2);
+                } else {
+                    root = name.substring(0, 1);
+                    suffix = name.substring(1);
+                }
+                if (suffix === 'm') name = root + 'min';
+                else if (suffix === '' || suffix === 'M') name = root + 'maj';
+                else name = root + suffix;
             }
 
-            // Normalize
-            let norm = 0;
-            for (let c = 0; c < 12; c++) norm += avg[c] * avg[c];
-            norm = Math.sqrt(norm);
-            if (norm < 1e-6) continue;
-            for (let c = 0; c < 12; c++) avg[c] /= norm;
-
-            // Find best template
-            let bestSim = -1, bestIdx = 0;
-            for (let t = 0; t < templateVecs.length; t++) {
-                const tv = templateVecs[t];
-                let tNorm = 0;
-                for (let c = 0; c < 12; c++) tNorm += tv[c] * tv[c];
-                tNorm = Math.sqrt(tNorm);
-                let dot = 0;
-                for (let c = 0; c < 12; c++) dot += avg[c] * tv[c] / tNorm;
-                if (dot > bestSim) { bestSim = dot; bestIdx = t; }
-            }
-
-            const chord = templateNames[bestIdx];
-            if (chord !== currentChord) {
+            if (name !== currentChord) {
                 if (currentChord) {
                     segments.push({
                         chord: currentChord,
-                        start: round4(startFrame * HOP_SIZE / SR),
-                        end: round4(f * HOP_SIZE / SR),
-                        confidence: 0.8,
+                        start: round4(currentStart),
+                        end: round4(f * frameDur),
+                        confidence: currentStrength / Math.max(1, f - currentStart / frameDur),
                         dissonance: getChordDissonance(currentChord),
                     });
                 }
-                currentChord = chord;
-                startFrame = f;
+                currentChord = name;
+                currentStart = f * frameDur;
+                currentStrength = chordStrengths[f] || 0;
+            } else {
+                currentStrength += chordStrengths[f] || 0;
             }
         }
         if (currentChord) {
             segments.push({
                 chord: currentChord,
-                start: round4(startFrame * HOP_SIZE / SR),
+                start: round4(currentStart),
                 end: round4(duration),
                 confidence: 0.8,
                 dissonance: getChordDissonance(currentChord),
             });
         }
 
-        // Post-processing: merge short segments
+        // Post-processing
         let merged = mergeShort(segments, 0.5);
         merged = rejectStrays(merged);
 
@@ -583,6 +591,14 @@
         originalFile = file;
 
         try {
+            // Init Essentia.js if needed
+            if (!essentia) {
+                updateStatus('Initializing Essentia.js WASM...');
+                const wasmModule = await EssentiaWASM();
+                essentia = new Essentia(wasmModule);
+                console.log('Essentia.js version:', essentia.version);
+            }
+
             // Step 1: Demucs separation
             updateStatus('Starting source separation...');
             const stems = await separateStems(file);
@@ -592,8 +608,9 @@
             const frames = extractFeatures(stems);
             updateStatus(`Extracted ${frames.length} frames`);
 
-            // Step 3: Harmonic analysis
-            showProgress(96, 'Analyzing harmony...');
+            // Step 3: Harmonic analysis (Essentia.js)
+            updateStatus('Analyzing harmony (Essentia.js)...');
+            showProgress(96, 'Running HPCP + ChordsDetection...');
             const { chords, key } = detectChords(stems, duration);
 
             // Step 4: UMAP
@@ -700,6 +717,8 @@
     // =====================================================================
     let scene, camera, renderer, controls;
     let stemLines = {}, stemMeshes = {};
+    let stemFrameData = {};  // stem → sorted array of {time, index}
+    let stemVisible = { drums: true, bass: true, vocals: true, other: true };
     let poppingSpheres = [];
 
     function initThree() {
@@ -731,30 +750,39 @@
             const stemFrames = frames.filter(f => f.stem === stem);
             if (stemFrames.length === 0) continue;
 
+            // Sort by time for progressive reveal
+            stemFrames.sort((a, b) => a.time - b.time);
+
             const geo = new THREE.BufferGeometry();
             const positions = new Float32Array(stemFrames.length * 3);
             const colors = new Float32Array(stemFrames.length * 3);
-            const sizes = new Float32Array(stemFrames.length);
+            const alphas = new Float32Array(stemFrames.length);
             const col = STEM_COLORS[stem];
+
+            // Store frame times for progressive reveal
+            stemFrameData[stem] = stemFrames.map((f, i) => ({ time: f.time, index: i }));
 
             for (let i = 0; i < stemFrames.length; i++) {
                 const f = stemFrames[i];
                 positions[i*3] = f.pos[0]; positions[i*3+1] = f.pos[1]; positions[i*3+2] = f.pos[2];
                 colors[i*3] = col.r; colors[i*3+1] = col.g; colors[i*3+2] = col.b;
-                sizes[i] = 0.3 + f.rms * 2.0;
+                alphas[i] = 0.0;  // Start invisible
             }
 
             geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
             geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
-            const mat = new THREE.PointsMaterial({ size: 0.5, vertexColors: true, transparent: true, opacity: 0.6 });
+            const mat = new THREE.PointsMaterial({
+                size: 0.5, vertexColors: true, transparent: true, opacity: 0.6,
+                depthWrite: false, blending: THREE.AdditiveBlending
+            });
             const points = new THREE.Points(geo, mat);
             scene.add(points);
             stemMeshes[stem] = points;
 
             // Line connecting temporal frames
             const lineGeo = new THREE.BufferGeometry();
-            lineGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
             const lineMat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.15 });
             const line = new THREE.Line(lineGeo, lineMat);
             scene.add(line);
@@ -1048,16 +1076,57 @@
     }
 
     // =====================================================================
+    //  STEM TOGGLE (multi-solo)
+    // =====================================================================
+    document.querySelectorAll('.legend-item').forEach(item => {
+        item.addEventListener('click', () => {
+            const stem = item.dataset.stem;
+            stemVisible[stem] = !stemVisible[stem];
+
+            // Update visual feedback
+            item.style.opacity = stemVisible[stem] ? 1 : 0.3;
+            item.querySelector('span').style.textDecoration = stemVisible[stem] ? 'none' : 'line-through';
+
+            // Toggle Three.js objects
+            if (stemMeshes[stem]) stemMeshes[stem].visible = stemVisible[stem];
+            if (stemLines[stem]) stemLines[stem].visible = stemVisible[stem];
+        });
+    });
+
+    // =====================================================================
     //  ANIMATION LOOP
     // =====================================================================
     function animate() {
         requestAnimationFrame(animate);
         controls.update();
-        renderer.render(scene, camera);
 
-        if (!vizData) return;
+        if (!vizData) { renderer.render(scene, camera); return; }
         const ct = getCurrentTime();
         if (ct > vizData.duration && isPlaying) { stopAudio(); pauseOffset = 0; }
+
+        // Progressive reveal: show points up to current time
+        for (const stem of STEMS) {
+            const mesh = stemMeshes[stem];
+            const line = stemLines[stem];
+            const frameData = stemFrameData[stem];
+            if (!mesh || !frameData) continue;
+
+            const geo = mesh.geometry;
+            const lineGeo = line.geometry;
+            const positions = geo.getAttribute('position');
+            const linePositions = lineGeo.getAttribute('position');
+
+            // Find how many points should be visible
+            let visibleCount = 0;
+            for (let i = 0; i < frameData.length; i++) {
+                if (frameData[i].time <= ct) visibleCount = i + 1;
+                else break;
+            }
+
+            // Update draw range for progressive reveal
+            geo.setDrawRange(0, visibleCount);
+            lineGeo.setDrawRange(0, visibleCount);
+        }
 
         // Update timeline
         scrubber.value = Math.round((ct / vizData.duration) * 1000);
@@ -1067,6 +1136,8 @@
         updateChordDisplay(ct);
         updateCoFGlyph(ct);
         updateTonnetzChord(ct);
+
+        renderer.render(scene, camera);
     }
 
     // =====================================================================
