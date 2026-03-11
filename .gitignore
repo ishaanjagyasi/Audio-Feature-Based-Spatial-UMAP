@@ -2,13 +2,15 @@
 __pycache__/
 *.pyc
 node_modules/
-frontend/models/
-frontend/js/demucs_onnx_simd.wasm
-frontend/js/demucs_onnx_simd.js
+dist/
 *.pdf
 miniconda.sh
 backend/
 stems/
 Music_to_Try/
 Imgs/
-harmonic_analysis.py
+
+# Large binary assets (model weights + WASM)
+frontend/react-app/public/models/
+frontend/react-app/public/js/demucs_onnx_simd.wasm
+frontend/react-app/public/js/demucs_onnx_simd.js
